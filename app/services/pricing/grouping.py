@@ -35,9 +35,7 @@ class OfferGroup:
 
     @property
     def featured(self) -> list[FeaturedOffer]:
-        available = [o for o in self.offers if o.offer_key and o.price > 0
-                     and o.currency == "RUB" and o.amount >= max(1, o.packing)
-                     and max(1, o.packing) <= 999]
+        available = [o for o in self.offers if o.can_order]
         if not available:
             return []
         dated = [o for o in available if o.delivery_time]
@@ -57,8 +55,8 @@ class OfferGroup:
         return len(self.offers)
 
     @property
-    def min_price(self) -> float:
-        return min(o.price for o in self.offers)
+    def min_price(self) -> float | None:
+        return min((o.price for o in self.offers if o.currency == "RUB"), default=None)
 
     @property
     def in_stock(self) -> bool:
@@ -116,5 +114,5 @@ def group_offers(offers: list[Offer]) -> SearchResult:
         group.offers.append(o)
     for g in groups.values():
         g.offers = sort_offers(g.offers)
-    analog_groups = sorted(groups.values(), key=lambda g: (not g.in_stock, g.min_price))
+    analog_groups = sorted(groups.values(), key=lambda g: (not g.in_stock, g.min_price if g.min_price is not None else float("inf")))
     return SearchResult(originals=originals, analog_groups=analog_groups)

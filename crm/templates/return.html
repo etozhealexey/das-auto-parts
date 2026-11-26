@@ -1,0 +1,87 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import hidden with context %}
+{% block content %}
+  <h1>Возврат №{{ item.id }}</h1>
+  <section class="panel">
+    <p>
+      <a href="/crm/orders/{{ item.order_id }}">{{ item.order.number }}</a> · <a href="/crm/customers/{{ item.customer_id }}">{{ item.customer.name }}</a></p>
+    <p>{{ return_statuses[item.status] }}</p>
+    {% for line in item.lines %}
+      <p>
+        <b>
+          {{ line.item.brand }}
+          {{ line.item.code }}</b> · {{ line.item.name or '' }} · {{ line.qty }} шт.</p>
+    {% endfor %}
+    <h2>Причина</h2>
+    <p class="preline">{{ item.reason }}</p>
+    <p class="preline">{{ item.comment or '' }}</p>
+  </section>
+  <form method="post" action="/crm/returns/{{ item.id }}" class="panel grid-form">
+    {{ hidden() }}
+    {% if error %}
+      <p class="form-error">{{ error }}</p>
+    {% endif %}
+    <label>Статус<select name="status">
+        {% for status in allowed %}
+          <option value="{{ status }}" {% if status==values.get("status",item.status) %}selected{% endif %}>{{ return_statuses[status] }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label class="wide">Ответ клиенту<textarea name="manager_comment" maxlength="2000">{{ values.get('manager_comment',item.manager_comment or '') }}</textarea>
+    </label>
+    <div class="wide">
+      <button>Сохранить решение</button>
+      <p class="muted">При отклонении укажите причину. Согласование заявки не возвращает деньги и товар на склад автоматически.</p>
+    </div>
+  </form>
+  {% if item.status == 'approved' and item.order.status in ('done', 'shipped') %}
+    <section class="panel">
+      <h2>Фактический возврат</h2>
+      {% if remaining.values()|sum %}
+        <form method="post" action="/crm/returns/{{ item.id }}/receive" class="grid-form">
+          {{ hidden() }}
+          <input type="hidden" name="version" value="{{ credit_version }}">
+          {% for line in item.lines if remaining[line.id] %}
+            <label>
+              {{ line.item.brand }}
+              {{ line.item.code }} · осталось {{ remaining[line.id] }} шт.
+              <input type="number" name="qty_{{ line.id }}" min="0" max="{{ remaining[line.id] }}" value="0">
+            </label>
+          {% endfor %}
+          <label class="check wide">
+            <input type="checkbox" name="restock" value="yes" checked>
+            Оприходовать позиции, ранее списанные со склада CRM, на исходные склады
+          </label>
+          <p class="muted wide">Если товар уже оприходован вручную, снимите отметку. Для позиций под заказ и заказов сайта складской документ оформляется отдельно. Выплату оформите в кассе.</p>
+          <div class="wide">
+            <button>Провести фактический возврат</button>
+          </div>
+        </form>
+      {% else %}
+        <p>Все согласованные позиции приняты.</p>
+      {% endif %}
+    </section>
+  {% endif %}
+  {% if credits %}
+    <section class="panel">
+      <h2>История проведения</h2>
+      {% for c in credits %}
+        <p>
+          {{ c.created_at|date('%d.%m.%Y %H:%M') }} · {{ 'Сторно' if c.reversal_of else 'Приёмка' }} №{{ c.id }}
+          · {{ c.qty }} шт. × {{ c.price|money }} · {{ c.reason }}
+          {% if c.stock_document_id %}
+            <a href="/crm/stock/{{ c.stock_document_id }}">Складской документ №{{ c.stock_document_id }}</a>
+          {% endif %}
+        </p>
+        {% if not c.reversal_of and c.id not in reversed_ids %}
+          <form method="post" action="/crm/returns/{{ item.id }}/credits/{{ c.id }}/reverse" class="inline">
+            {{ hidden() }}
+            <label>Причина сторно <input name="reason" maxlength="500" required>
+            </label>
+            <button class="light">Сторнировать приёмку №{{ c.id }}</button>
+          </form>
+        {% endif %}
+      {% endfor %}
+    </section>
+  {% endif %}
+{% endblock %}

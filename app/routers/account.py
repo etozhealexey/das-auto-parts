@@ -1,20 +1,19 @@
 """Гараж, сметы, кабинет менеджера и ручной учёт оплат."""
 
-import secrets
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
-from hmac import compare_digest
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from sqlalchemy import delete, func, select, update
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.csrf import form_data
 from app.db import get_session
 from app.deps import get_current_customer
-from app.models import Customer, Estimate, EstimateLine, Order, Payment, Vehicle
+from app.models import Estimate, EstimateLine, Vehicle
+from app.services.settlements import statement
 from app.templating import templates
 
 router = APIRouter()
@@ -41,26 +40,16 @@ async def manager(customer=Depends(member)):
 
 
 def render(request, customer, template, **context):
-    token = request.session.setdefault("form_token", secrets.token_urlsafe(32))
     return templates.TemplateResponse(
         request,
         template,
         {
             "customer": customer,
-            "csrf": token,
             "statuses": ESTIMATE_STATUSES,
             "order_statuses": ORDER_STATUSES,
             **context,
         },
     )
-
-
-async def form_data(request):
-    data = await request.form()
-    token = request.session.get("form_token", "")
-    if not token or not compare_digest(str(data.get("csrf", "")), token):
-        raise HTTPException(403, "Форма устарела. Обновите страницу и повторите действие.")
-    return data
 
 
 def text(data, key, limit, required=False):
@@ -345,28 +334,6 @@ async def remove_estimate(
     return redirect("/estimates")
 
 
-async def statement(session, customer_id):
-    orders = (
-        await session.scalars(
-            select(Order).where(Order.customer_id == customer_id).order_by(Order.id.desc())
-        )
-    ).all()
-    payments = (
-        await session.scalars(
-            select(Payment).where(Payment.customer_id == customer_id).order_by(Payment.id.desc())
-        )
-    ).all()
-    charged = sum((Decimal(str(o.total)) for o in orders if o.status != "cancelled"), Decimal(0))
-    paid = sum((Decimal(str(p.amount)) for p in payments), Decimal(0))
-    return {
-        "account_orders": orders,
-        "payments": payments,
-        "charged": charged,
-        "paid": paid,
-        "balance": charged - paid,
-    }
-
-
 @router.get("/settlements")
 async def settlements(
     request: Request, customer=Depends(member), session: AsyncSession = Depends(get_session)
@@ -378,156 +345,3 @@ async def settlements(
         active="settlements",
         **await statement(session, customer.id),
     )
-
-
-@router.get("/manager")
-async def manager_home(
-    request: Request, customer=Depends(manager), session: AsyncSession = Depends(get_session)
-):
-    clients = (await session.scalars(select(Customer).order_by(Customer.name))).all()
-    orders = (
-        await session.scalars(
-            select(Order).options(selectinload(Order.customer)).order_by(Order.id.desc()).limit(200)
-        )
-    ).all()
-    return render(
-        request, customer, "manager.html", active="manager", clients=clients, orders=orders
-    )
-
-
-@router.get("/manager/orders/{order_id}")
-async def manager_order(
-    order_id: int,
-    request: Request,
-    customer=Depends(manager),
-    session: AsyncSession = Depends(get_session),
-):
-    order = await session.scalar(
-        select(Order)
-        .options(selectinload(Order.items), selectinload(Order.customer))
-        .where(Order.id == order_id)
-    )
-    if order is None:
-        raise HTTPException(404, "Заказ не найден")
-    return render(request, customer, "manager_order.html", active="manager", order=order)
-
-
-@router.post("/manager/orders/{order_id}")
-async def manager_order_save(
-    order_id: int,
-    request: Request,
-    customer=Depends(manager),
-    session: AsyncSession = Depends(get_session),
-):
-    data = await form_data(request)
-    order = await session.get(Order, order_id)
-    if order is None:
-        raise HTTPException(404, "Заказ не найден")
-    if data.get("status") not in ORDER_STATUSES:
-        raise HTTPException(422, "Неизвестный статус заказа")
-    order.status = data["status"]
-    await session.commit()
-    return redirect(f"/manager/orders/{order_id}")
-
-
-@router.get("/manager/customers/{client_id}")
-async def manager_client(
-    client_id: int,
-    request: Request,
-    customer=Depends(manager),
-    session: AsyncSession = Depends(get_session),
-):
-    client = await session.get(Customer, client_id)
-    if client is None:
-        raise HTTPException(404, "Клиент не найден")
-    return render(
-        request,
-        customer,
-        "manager_client.html",
-        active="manager",
-        client=client,
-        **await statement(session, client_id),
-    )
-
-
-@router.post("/manager/customers/{client_id}")
-async def manager_client_save(
-    client_id: int,
-    request: Request,
-    customer=Depends(manager),
-    session: AsyncSession = Depends(get_session),
-):
-    data = await form_data(request)
-    client = await session.get(Customer, client_id)
-    if client is None:
-        raise HTTPException(404, "Клиент не найден")
-    client.manager_name = text(data, "manager_name", 100)
-    client.manager_phone = text(data, "manager_phone", 50)
-    await session.commit()
-    return redirect(f"/manager/customers/{client_id}")
-
-
-@router.post("/manager/customers/{client_id}/payments")
-async def record_payment(
-    client_id: int,
-    request: Request,
-    customer=Depends(manager),
-    session: AsyncSession = Depends(get_session),
-):
-    data = await form_data(request)
-    if await session.get(Customer, client_id) is None:
-        raise HTTPException(404, "Клиент не найден")
-    reference = text(data, "reference", 150, True)
-    if reference.startswith("reversal:"):
-        raise HTTPException(422, "Префикс reversal: зарезервирован")
-    payment = Payment(
-        customer_id=client_id,
-        manager_id=customer.id,
-        amount=money(data, "amount", True),
-        reference=reference,
-        comment=text(data, "comment", 500),
-    )
-    session.add(payment)
-    try:
-        await session.commit()
-    except IntegrityError:
-        await session.rollback()
-        raise HTTPException(409, "Оплата с таким номером документа уже записана") from None
-    return redirect(f"/manager/customers/{client_id}")
-
-
-@router.post("/manager/payments/{payment_id}/reverse")
-async def reverse_payment(
-    payment_id: int,
-    request: Request,
-    customer=Depends(manager),
-    session: AsyncSession = Depends(get_session),
-):
-    data = await form_data(request)
-    payment = await session.scalar(
-        select(Payment).where(Payment.id == payment_id).with_for_update()
-    )
-    if payment is None:
-        raise HTTPException(404, "Оплата не найдена")
-    reason = text(data, "reason", 500, True)
-    if payment.reversal_of or await session.scalar(
-        select(Payment.id).where(Payment.reversal_of == payment_id)
-    ):
-        raise HTTPException(409, "Оплата уже сторнирована или является сторно")
-    session.add(
-        Payment(
-            customer_id=payment.customer_id,
-            manager_id=customer.id,
-            amount=-payment.amount,
-            reference=f"reversal:{payment.id}",
-            comment=reason,
-            reversal_of=payment.id,
-        )
-    )
-    client_id = payment.customer_id
-    try:
-        await session.commit()
-    except IntegrityError:
-        await session.rollback()
-        raise HTTPException(409, "Оплата уже сторнирована") from None
-    return redirect(f"/manager/customers/{client_id}")

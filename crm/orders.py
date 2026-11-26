@@ -1,0 +1,291 @@
+import re
+import secrets
+from datetime import UTC, datetime
+from decimal import Decimal
+
+from fastapi import HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm import selectinload
+
+from app.models import Customer, Order, OrderItem, ReturnRequest
+from crm.common import STATUS, audit, check_version, integer, money, rounded, text, timestamp
+from crm.inventory import document, move_stock
+from crm.models import OrderLineMeta, OrderMeta, PrintDocument, Product
+
+
+def code_key(value):
+    return re.sub(r"[^0-9A-ZА-Я]", "", value.upper())
+
+
+async def get_order(session, order_id, lock=False):
+    query = (
+        select(Order)
+        .where(Order.id == order_id)
+        .options(selectinload(Order.items), selectinload(Order.customer))
+        # Родитель защищает состав и версию между отдельными SELECT при READ COMMITTED.
+        .with_for_update(read=not lock)
+        .execution_options(populate_existing=True)
+    )
+    order = await session.scalar(query)
+    if order is None:
+        raise HTTPException(404, "Заказ не найден")
+    meta = await session.get(OrderMeta, order_id, populate_existing=True)
+    return order, meta
+
+
+async def ensure_meta(session, order, meta):
+    if meta is None:
+        meta = OrderMeta(
+            order_id=order.id,
+            start=order.created_at,
+            end=order.created_at,
+            color="",
+            discount=0,
+            manual=False,
+            version=1,
+        )
+        session.add(meta)
+        await session.flush()
+    return meta
+
+
+def version(meta, data):
+    check_version(data, meta.version if meta else 0)
+
+
+def require_items(status, count):
+    if status not in ("draft", "cancelled") and not count:
+        raise HTTPException(409, "Действующий заказ должен содержать хотя бы один товар")
+
+
+async def editable(session, order, meta):
+    if not meta or not meta.manual:
+        raise HTTPException(409, "Состав заказа с сайта зафиксирован при оформлении")
+    if order.status in ("done", "shipped", "cancelled"):
+        raise HTTPException(409, "Состав завершённого заказа менять нельзя")
+    if await session.scalar(
+        select(ReturnRequest.id).where(ReturnRequest.order_id == order.id).limit(1)
+    ):
+        raise HTTPException(409, "По заказу есть возврат: состав зафиксирован")
+    if await session.scalar(
+        select(PrintDocument.id).where(PrintDocument.order_id == order.id).limit(1)
+    ):
+        raise HTTPException(409, "По заказу выпущен документ: состав зафиксирован")
+
+
+async def product_for(session, data):
+    if data.get("product_id"):
+        product = await session.get(Product, integer(data["product_id"]))
+        if not product or not product.active:
+            raise HTTPException(422, "Выберите действующий товар")
+        return product
+    code = text(data, "code", 100, True)
+    brand = text(data, "brand", 150)
+    key = code_key(code)
+    if not key:
+        raise HTTPException(422, "Укажите артикул с буквами или цифрами")
+    product = await session.scalar(
+        select(Product).where(Product.code_key == key, Product.brand_key == brand.upper())
+    )
+    if product:
+        if not product.active:
+            raise HTTPException(409, "Товар в архиве. Восстановите его в справочнике")
+        return product
+    product = Product(
+        code=code,
+        code_key=key,
+        brand=brand,
+        brand_key=brand.upper(),
+        name=text(data, "name", 300, True),
+        price=money(data.get("price", 0)),
+        cost=money(data.get("cost", 0)),
+    )
+    session.add(product)
+    await session.flush()
+    return product
+
+
+async def recalculate(session, order, meta):
+    metas = {
+        m.item_id: m
+        for m in (
+            await session.scalars(
+                select(OrderLineMeta).where(OrderLineMeta.item_id.in_([i.id for i in order.items]))
+            )
+        ).all()
+    }
+    total = Decimal(0)
+    for line in order.items:
+        if line.id in metas:
+            line.price = rounded(metas[line.id].base_price * (1 - Decimal(meta.discount) / 100))
+        total += line.price * line.qty
+    if total > Decimal("9999999999.99"):
+        raise HTTPException(422, "Сумма заказа превышает допустимую")
+    order.total = total
+
+
+async def create_order(session, user, data):
+    client = await session.get(Customer, integer(data.get("customer_id")))
+    if not client or not client.is_active:
+        raise HTTPException(422, "Выберите действующего контрагента")
+    start = timestamp(data.get("start"))
+    end = timestamp(data.get("end") or data.get("start"))
+    if end < start:
+        raise HTTPException(422, "Окончание не может быть раньше начала")
+    order = Order(
+        customer_id=client.id,
+        number="TMP-" + secrets.token_hex(10),
+        status="draft",
+        total=0,
+        contact_name=client.contact_name or client.name,
+        phone=client.phone,
+        comment=text(data, "comment", 2000),
+        delivery_method="delivery",
+        supplier_status="disabled",
+        supplier="crm",
+    )
+    session.add(order)
+    await session.flush()
+    order.number = f"CRM-{10000 + order.id}"
+    session.add(
+        OrderMeta(
+            order_id=order.id, start=start, end=end, manual=True, version=1, discount=0, color=""
+        )
+    )
+    audit(session, user, "order.create", order.id, customer_id=client.id)
+    return order
+
+
+async def save_order(session, user, order, meta, data):
+    version(meta, data)
+    meta = await ensure_meta(session, order, meta)
+    status = text(data, "status", 30, True)
+    if status not in STATUS:
+        raise HTTPException(422, "Неизвестный статус")
+    if status == "draft" and (not meta.manual or order.status != "draft"):
+        raise HTTPException(409, "Действующий заказ нельзя вернуть в черновики")
+    if order.status in ("done", "shipped") and status not in (order.status, "done"):
+        raise HTTPException(409, "Отгруженный заказ фиксирован. Оформите возврат или корректировку")
+    if order.status == "cancelled" and status != "cancelled":
+        raise HTTPException(409, "Отменённый заказ нельзя открыть повторно")
+    if meta.manual:
+        require_items(status, len(order.items))
+    start = timestamp(data.get("start"))
+    end = timestamp(data.get("end") or data.get("start"))
+    if end < start:
+        raise HTTPException(422, "Окончание не может быть раньше начала")
+    color = text(data, "color", 7)
+    if color and not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+        raise HTTPException(422, "Некорректный цвет")
+    if meta.manual:
+        discount = money(data.get("discount", meta.discount), maximum=Decimal(100))
+        if discount != meta.discount:
+            await editable(session, order, meta)
+            meta.discount = discount
+            await recalculate(session, order, meta)
+    if meta.manual and status in ("done", "shipped") and order.status not in ("done", "shipped"):
+        lines = (
+            await session.scalars(
+                select(OrderLineMeta)
+                .where(OrderLineMeta.item_id.in_([i.id for i in order.items]))
+                .order_by(OrderLineMeta.warehouse_id, OrderLineMeta.product_id)
+            )
+        ).all()
+        docs = {}
+        items = {i.id: i for i in order.items}
+        for line in lines:
+            if line.warehouse_id and not line.issued:
+                if line.warehouse_id not in docs:
+                    docs[line.warehouse_id] = await document(
+                        session,
+                        user.id,
+                        "issue",
+                        line.warehouse_id,
+                        order_id=order.id,
+                        reference=order.number,
+                    )
+                item = items[line.item_id]
+                cost = await move_stock(
+                    session, docs[line.warehouse_id], line.product_id, -item.qty, Decimal(0)
+                )
+                item.supplier_price = rounded(cost / item.qty)
+                line.issued = True
+    if status in ("done", "shipped") and order.status not in ("done", "shipped"):
+        meta.completed_at = datetime.now(UTC)
+    old = order.status
+    order.status = status
+    order.comment = text(data, "comment", 2000)
+    order.phone = text(data, "phone", 50)
+    order.contact_name = text(data, "contact_name", 150)
+    order.address = text(data, "address", 2000)
+    meta.start, meta.end, meta.color = start, end, color
+    meta.version += 1
+    audit(
+        session, user, "order.save", order.id, old_status=old, status=status, version=meta.version
+    )
+
+
+async def add_line(session, user, order, meta, data):
+    version(meta, data)
+    await editable(session, order, meta)
+    product = await product_for(session, data)
+    qty = integer(data.get("qty"), 1, 100000)
+    price = money(data.get("price", product.price))
+    cost = money(data.get("cost", product.cost))
+    warehouse = integer(data["warehouse_id"]) if data.get("warehouse_id") else None
+    if warehouse:
+        from crm.models import Warehouse
+
+        if not await session.get(Warehouse, warehouse):
+            raise HTTPException(422, "Склад не найден")
+    item = OrderItem(
+        order_id=order.id,
+        provider="crm",
+        brand=product.brand,
+        code=product.code,
+        name=product.name,
+        supplier_price=cost,
+        price=price,
+        qty=qty,
+        supplier="Свой склад" if warehouse else "Под заказ",
+    )
+    session.add(item)
+    await session.flush()
+    session.add(
+        OrderLineMeta(
+            item_id=item.id, product_id=product.id, warehouse_id=warehouse, base_price=price
+        )
+    )
+    order.items.append(item)
+    await session.flush()
+    await recalculate(session, order, meta)
+    meta.version += 1
+    audit(session, user, "order.line.add", order.id, item_id=item.id, qty=qty)
+
+
+async def edit_line(session, user, order, meta, item_id, data):
+    version(meta, data)
+    await editable(session, order, meta)
+    item = next((i for i in order.items if i.id == item_id), None)
+    if item is None:
+        raise HTTPException(404, "Позиция не найдена")
+    line = await session.get(OrderLineMeta, item.id)
+    if data.get("action") == "delete":
+        require_items(order.status, len(order.items) - 1)
+        await session.delete(line)
+        order.items.remove(item)
+    else:
+        item.qty = integer(data.get("qty"), 1, 100000)
+        line.base_price = money(data.get("price"))
+        item.supplier_price = money(data.get("cost"))
+    await session.flush()
+    await recalculate(session, order, meta)
+    meta.version += 1
+    audit(
+        session,
+        user,
+        "order.line.edit",
+        order.id,
+        item_id=item_id,
+        action_name=str(data.get("action", "save")),
+    )

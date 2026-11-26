@@ -283,17 +283,16 @@ async def fetch_price_list(
         raise PriceListError(f"Не удалось скачать прайс с {host}: {type(exc).__name__}") from None
     log.info("Прайс %s: HTTP %s", host, response.status_code)
     if response.status_code == 304:
-        return FetchResult("not_modified", None, etag, None, Path(parts.path).name or "pricelist")
+        return FetchResult("not_modified", None, etag, None, "pricelist.csv")
     if not response.is_success:
         raise PriceListError(f"Прайс с {host}: HTTP {response.status_code}")
-    # после редиректа имя файла берём из конечного адреса: там обычно настоящее имя архива
-    file_name = Path(response.url.path).name or Path(parts.path).name or "pricelist"
+    # URL и конечный путь редиректа могут содержать приватную часть даже в имени файла.
     return FetchResult(
         "ok",
         bytes(content),
         response.headers.get("ETag"),
         response.headers.get("Last-Modified"),
-        file_name,
+        "pricelist.csv",
     )
 
 

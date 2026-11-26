@@ -46,28 +46,34 @@ def initials_from_name(name: str) -> str:
     if not words:
         return "КЛ"
     if len(words) >= 2:
-        return (words[0][0] + words[1][0]).upper()
+        return (words[0][0] + words[1][0]).upper()[:4]
     word = words[0]
     caps = [ch for ch in word if ch.isupper()]
     if len(caps) >= 2:
         return (caps[0] + caps[1]).upper()
-    return word[:2].upper()
+    return word[:2].upper()[:4]
 
 
 def validate_registration(
     *, company: str, inn: str, contact_name: str, email: str, phone: str, password: str, password2: str
 ) -> dict[str, str]:
     errors: dict[str, str] = {}
-    if len(company.strip()) < 2:
+    if len(company.strip()) > 200:
+        errors["company"] = "Название компании — до 200 символов"
+    elif len(company.strip()) < 2:
         errors["company"] = "Укажите название компании"
     inn_digits = inn.strip()
     if inn_digits and not (inn_digits.isdigit() and len(inn_digits) in (10, 12)):
         errors["inn"] = "ИНН состоит из 10 или 12 цифр"
-    if len(contact_name.strip()) < 2:
+    if len(contact_name.strip()) > 150:
+        errors["contact_name"] = "Контактное лицо — до 150 символов"
+    elif len(contact_name.strip()) < 2:
         errors["contact_name"] = "Укажите контактное лицо"
-    if not _EMAIL_RE.match(email.strip()):
+    if len(normalize_email(email)) > 200 or not _EMAIL_RE.match(email.strip()):
         errors["email"] = "Некорректный e-mail"
-    if len(re.sub(r"\D", "", phone)) < 10:
+    if len(phone.strip()) > 50:
+        errors["phone"] = "Телефон — до 50 символов"
+    elif len(re.sub(r"\D", "", phone)) < 10:
         errors["phone"] = "Укажите телефон"
     if len(password) < 8:
         errors["password"] = "Пароль не короче 8 символов"

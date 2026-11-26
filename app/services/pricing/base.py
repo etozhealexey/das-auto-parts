@@ -1,6 +1,7 @@
 """Общий контракт источника цен. Любой поставщик реализует PriceProvider."""
 
 from datetime import datetime
+from math import isfinite
 from typing import Protocol
 
 from pydantic import BaseModel
@@ -40,6 +41,12 @@ class Offer(BaseModel):
     unit: str | None = None
     offer_key: str | None = None
     raw: dict | None = None
+
+    @property
+    def can_order(self) -> bool:
+        step = max(1, self.packing)
+        return bool(self.offer_key and self.currency == "RUB" and isfinite(self.price)
+                    and self.price > 0 and step <= min(self.amount, 999))
 
     @property
     def is_original_request(self) -> bool:
@@ -85,6 +92,10 @@ class PriceProviderError(Exception):
     def __init__(self, message: str, code: int | None = None):
         super().__init__(message)
         self.code = code
+
+
+class OrderNotSubmitted(PriceProviderError):
+    """Preflight failed before any external purchase request was sent."""
 
 
 class PriceProvider(Protocol):

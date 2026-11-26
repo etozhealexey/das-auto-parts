@@ -1,0 +1,18 @@
+{% extends 'base.html' %}
+{% block title %}Заявки на возврат — {{ settings.site_name }}{% endblock %}
+{% block content %}
+<div class="wrap section account-page">
+  <h1 class="page-title">{{ 'Заявки на возврат' if manager_view else 'Мои заявки на возврат' }}</h1>
+  <p class="muted">Последние 200 заявок.</p>
+  <div class="panel table-scroll"><table class="table">
+    <thead><tr><th>Заявка</th><th>Заказ</th>{% if manager_view %}<th>Клиент</th>{% endif %}<th>Статус</th><th>Дата</th></tr></thead>
+    <tbody>{% for item in returns %}<tr>
+      <td><a class="link" href="{{ '/manager/returns/' if manager_view else '/returns/' }}{{ item.id }}">Возврат №{{ item.id }}</a></td>
+      <td><a href="{{ '/manager/orders/' if manager_view else '/orders/' }}{{ item.order_id }}">{{ item.order.number }}</a></td>
+      {% if manager_view %}<td>{{ item.customer.name }}</td>{% endif %}
+      <td>{{ return_statuses[item.status] }}</td><td>{{ item.created_at|date('%d.%m.%Y %H:%M') }}</td>
+    </tr>{% else %}<tr><td colspan="5">Заявок пока нет.</td></tr>{% endfor %}</tbody>
+  </table></div>
+  <a class="link" href="{{ '/manager' if manager_view else '/orders' }}">{{ '← Кабинет менеджера' if manager_view else '← Мои заказы' }}</a>
+</div>
+{% endblock %}

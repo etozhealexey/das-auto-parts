@@ -1,9 +1,11 @@
 """Передача заказов клиентов поставщику (autoeuro) от имени нашего аккаунта.
 
 Заказ создаётся на сайте всегда; отправка поставщику — отдельный шаг со статусом в Order:
-  pending  — ещё не отправляли
+  queued   — новый заказ магазина, ещё не отправляли
+  pending, failed — старый протокол, требуется ручная сверка
   sent     — принят поставщиком, supplier_order_id — номер у поставщика
-  failed   — попытка не удалась (сбой API или заказ не принят); повторяется фоновым циклом
+  retryable — запрос не отправлялся или поставщик явно его отклонил; разрешён повтор
+  review   — отправка начата, исход проверяется; автоматический повтор исключён
   disabled — отправка выключена настройкой SUPPLIER_ORDERS_ENABLED
 """
 
@@ -11,19 +13,29 @@ import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.config import get_settings
 from app.db import SessionLocal
 from app.models import Order
-from app.services.pricing import PriceProviderError, get_pricing_service
-from app.services.pricing.base import PriceProvider, SupplierOrderItem
+from app.services.pricing import get_pricing_service
+from app.services.pricing.base import (
+    OrderNotSubmitted,
+    PriceProvider,
+    PriceProviderError,
+    SupplierOrderItem,
+)
 
 log = logging.getLogger(__name__)
+DISABLED_MESSAGE = 'Отправка поставщику выключена (SUPPLIER_ORDERS_ENABLED=false)'
 
-RETRYABLE = ("pending", "failed")
+
+def awaiting_dispatch():
+    # Legacy failed attempts may already be accepted. Only new, explicitly safe
+    # failures can be retried. Leave historical records untouched for reconciliation.
+    return Order.supplier_status.in_(("queued", "retryable"))
 
 
 def build_comment(order: Order) -> str:
@@ -33,48 +45,79 @@ def build_comment(order: Order) -> str:
     return "; ".join(p for p in parts if p)[:255]
 
 
-async def send_order(session: AsyncSession, order: Order, provider: PriceProvider | None = None) -> Order:
+async def send_order(
+    session: AsyncSession, order: Order, provider: PriceProvider | None = None
+) -> Order:
     """Отправить один заказ. Меняет supplier_* поля и коммитит."""
     settings = get_settings()
-    if order.supplier_status == "sent" or order.status == "cancelled":
-        return order
     provider = provider or get_pricing_service().provider
-    order.supplier = provider.name
-
-    if not settings.supplier_orders_enabled:
-        order.supplier_status = "disabled"
-        order.supplier_message = "Отправка поставщику выключена (SUPPLIER_ORDERS_ENABLED=false)"
-        await session.commit()
+    enabled = settings.supplier_orders_enabled
+    # Commit the claim BEFORE the network call. A lost response, process crash or
+    # failed final commit therefore leaves the same order quarantined for reconciliation.
+    review_message = (
+        "Результат отправки требует сверки. Проверьте заказ у поставщика по номеру "
+        "магазина перед любой повторной закупкой."
+    )
+    claim = (
+        update(Order)
+        .where(
+            Order.id == order.id,
+            Order.status != "cancelled",
+            awaiting_dispatch(),
+            Order.supplier_order_id.is_(None),
+            Order.supplier_attempts < settings.supplier_orders_max_attempts,
+        )
+        .values(
+            supplier=provider.name,
+            supplier_status="review" if enabled else "disabled",
+            supplier_attempts=Order.supplier_attempts + int(enabled),
+            supplier_message=review_message
+            if enabled
+            else DISABLED_MESSAGE,
+        )
+        .returning(Order.id)
+    )
+    claimed = await session.scalar(claim)
+    await session.commit()
+    if claimed is None or not enabled:
+        await session.refresh(order)
         return order
-
+    order = await load_order(session, claimed)
     items = [
         SupplierOrderItem(offer_key=i.offer_key, quantity=i.qty)
         for i in order.items
         if i.offer_key and i.provider == provider.name
     ]
     skipped = len(order.items) - len(items)
-    order.supplier_attempts += 1
     if not items:
-        order.supplier_status = "failed"
+        order.supplier_status = "retryable"
         order.supplier_message = "В заказе нет позиций текущего поставщика"
         await session.commit()
         return order
 
     try:
         result = await provider.create_order(items, comment=build_comment(order))
-    except PriceProviderError as exc:
-        order.supplier_status = "failed"
+    except OrderNotSubmitted as exc:
+        order.supplier_status = "retryable"
         order.supplier_message = str(exc)
         log.warning("Заказ %s не отправлен в %s: %s", order.number, provider.name, exc)
+    except PriceProviderError as exc:
+        # Unclassified errors from a provider may follow acceptance of the purchase.
+        log.warning("Заказ %s требует сверки (%s)", order.number, type(exc).__name__)
+        return order
     else:
+        if result.accepted != bool(result.order_id):
+            return order
         if result.accepted:
             order.supplier_status = "sent"
             order.supplier_order_id = result.order_id
             order.supplier_sent_at = datetime.now(UTC)
-            order.supplier_message = result.message + (f"; пропущено позиций: {skipped}" if skipped else "")
+            order.supplier_message = result.message + (
+                f"; пропущено позиций: {skipped}" if skipped else ""
+            )
             log.info("Заказ %s передан в %s как №%s", order.number, provider.name, result.order_id)
         else:
-            order.supplier_status = "failed"
+            order.supplier_status = "retryable"
             order.supplier_message = result.message or "Поставщик не принял заказ"
             log.warning("Заказ %s отклонён %s: %s", order.number, provider.name, result.message)
     await session.commit()
@@ -86,6 +129,7 @@ async def load_order(session: AsyncSession, order_id: int) -> Order | None:
         select(Order)
         .options(selectinload(Order.items), selectinload(Order.customer))
         .where(Order.id == order_id)
+        .execution_options(populate_existing=True)
     )
 
 
@@ -109,7 +153,9 @@ async def resend_pending(session: AsyncSession, *, max_age: timedelta = timedelt
             select(Order)
             .options(selectinload(Order.items), selectinload(Order.customer))
             .where(
-                Order.supplier_status.in_(RETRYABLE),
+                awaiting_dispatch(),
+                Order.status != 'cancelled',
+                Order.supplier_order_id.is_(None),
                 Order.supplier_attempts < settings.supplier_orders_max_attempts,
                 Order.created_at >= since,
             )

@@ -275,14 +275,14 @@ async def test_fetch_price_list_follows_redirect_and_takes_file_name():
         "https://pricelist.test/get?token=SECRET", timeout=5, transport=httpx.MockTransport(handler)
     )
     assert (result.status, result.content, result.etag) == ("ok", b"zip", ETAG)
-    assert result.file_name == "PriceAE_1.zip"
+    assert result.file_name == "pricelist.csv"
 
 
 async def test_fetch_price_list_not_modified_and_error():
     server = PriceServer()
     result = await importer.fetch_price_list(URL, etag=ETAG, timeout=5, transport=server.transport)
     assert result.status == "not_modified" and result.content is None
-    assert result.etag == ETAG and result.file_name == "price.zip"
+    assert result.etag == ETAG and result.file_name == "pricelist.csv"
     server.status = 403
     with pytest.raises(importer.PriceListError, match="HTTP 403") as exc_info:
         await importer.fetch_price_list(URL, timeout=5, transport=server.transport)
@@ -456,3 +456,14 @@ async def test_remote_snapshot_restored_after_manual_import(db_sessionmaker, set
     assert restored.status == "done" and restored.id != manual.id
     assert "If-None-Match" not in server.requests[-1].headers
     assert await count_items(db_sessionmaker, import_id=restored.id) == ROWS_UNIQUE
+
+
+async def test_plain_remote_csv_uses_public_file_name(db_sessionmaker, settings, monkeypatch):
+    from tests.pricelist_samples import csv_bytes
+
+    monkeypatch.setattr(settings, "price_list_url", "https://prices.test/private-account-name.csv")
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, content=csv_bytes()))
+    record = await run_import(db_sessionmaker, transport=transport)
+    assert record.status == "done"
+    assert record.file_name == "pricelist.csv"
+    assert "private-account-name" not in record.source

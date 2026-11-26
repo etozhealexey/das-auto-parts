@@ -1,5 +1,6 @@
 """Модели данных. Один модуль, пока их немного; при росте разнесём по пакету."""
 
+import hashlib
 import re
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -9,6 +10,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import (
     JSON,
     Boolean,
+    CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
@@ -101,7 +103,18 @@ class Customer(Base):
     vehicles: Mapped[list["Vehicle"]] = relationship(back_populates="customer")
     estimates: Mapped[list["Estimate"]] = relationship(back_populates="customer")
     orders: Mapped[list["Order"]] = relationship(back_populates="customer")
-    cart_items: Mapped[list["CartItem"]] = relationship(back_populates="customer")
+    cart_items: Mapped[list["CartItem"]] = relationship(
+        back_populates="customer",
+        primaryjoin="and_(Customer.id == CartItem.customer_id, CartItem.merged_into_id.is_(None))",
+    )
+
+
+class CustomerSession(Base):
+    __tablename__ = "customer_sessions"
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id", ondelete="CASCADE"))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
 class Vehicle(Base):
@@ -149,7 +162,7 @@ class Order(Base):
     )  # new | confirmed | shipped | done | cancelled
     total: Mapped[float] = mapped_column(Numeric(12, 2), default=0)
     delivery_method: Mapped[str] = mapped_column(
-        String(20), default="pickup", server_default="pickup"
+        String(20), default="delivery", server_default="delivery"
     )
     address: Mapped[str | None] = mapped_column(Text)
     contact_name: Mapped[str | None] = mapped_column(String(150))
@@ -190,6 +203,7 @@ class OrderItem(Base):
     price: Mapped[float] = mapped_column(Numeric(12, 2))
     qty: Mapped[int] = mapped_column(Integer, default=1)
     delivery_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    delivery_time_max: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     order: Mapped[Order] = relationship(back_populates="items")
 
@@ -198,10 +212,24 @@ class OrderItem(Base):
         return Decimal(str(self.price)) * self.qty
 
 
+def cart_offer_digest(context) -> str:
+    key = context.get_current_parameters()["offer_key"]
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
 class CartItem(Base):
     """Корзина. До входа привязана к cart_token из cookie-сессии, после входа — к клиенту."""
 
     __tablename__ = "cart_items"
+    __table_args__ = (
+        Index("uq_cart_customer_offer", "customer_id", "provider", "offer_digest", unique=True,
+              postgresql_where=column("merged_into_id").is_(None),
+              sqlite_where=column("merged_into_id").is_(None)),
+        Index("uq_cart_guest_offer", "cart_token", "provider", "offer_digest", unique=True,
+              postgresql_where=column("merged_into_id").is_(None) & column("customer_id").is_(None),
+              sqlite_where=column("merged_into_id").is_(None) & column("customer_id").is_(None)),
+
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     customer_id: Mapped[int | None] = mapped_column(
@@ -210,6 +238,10 @@ class CartItem(Base):
     cart_token: Mapped[str | None] = mapped_column(String(64), index=True)
     provider: Mapped[str] = mapped_column(String(30))
     offer_key: Mapped[str] = mapped_column(Text)
+    # Preserve the original rows and quantities when consolidating legacy duplicate carts.
+    merged_into_id: Mapped[int | None] = mapped_column(Integer)
+    before_merge_qty: Mapped[int | None] = mapped_column(Integer)
+    offer_digest: Mapped[str] = mapped_column(String(64), default=cart_offer_digest)
     brand: Mapped[str] = mapped_column(String(150))
     code: Mapped[str] = mapped_column(String(100))
     name: Mapped[str | None] = mapped_column(String(300))
@@ -219,6 +251,7 @@ class CartItem(Base):
     price: Mapped[float] = mapped_column(Numeric(12, 2))
     qty: Mapped[int] = mapped_column(Integer, default=1)
     delivery_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    delivery_time_max: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     customer: Mapped[Customer | None] = relationship(back_populates="cart_items")
@@ -237,6 +270,7 @@ class PriceOffer(Base):
 
     __tablename__ = "price_offers"
     __table_args__ = (
+        Index("ix_price_offers_generation", "provider", "query_code", "fetched_at"),
         Index(
             "ix_price_offers_cart_lookup",
             "provider",
@@ -398,3 +432,45 @@ class Payment(Base):
     comment: Mapped[str | None] = mapped_column(String(500))
     reversal_of: Mapped[int | None] = mapped_column(ForeignKey("payments.id"), unique=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ReturnRequest(Base):
+    """Заявка клиента; не выполняет возврат денег или заказ поставщику."""
+
+    __tablename__ = "return_requests"
+    __table_args__ = (
+        CheckConstraint("status IN ('new', 'in_review', 'approved', 'rejected')", name="ck_return_status"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), index=True)
+    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id"), index=True)
+    request_key: Mapped[str] = mapped_column(String(32), unique=True)
+    reason: Mapped[str] = mapped_column(String(1000))
+    comment: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(20), default="new", server_default="new")
+    manager_comment: Mapped[str | None] = mapped_column(Text)
+    manager_id: Mapped[int | None] = mapped_column(ForeignKey("customers.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    order: Mapped[Order] = relationship()
+    customer: Mapped[Customer] = relationship(foreign_keys=[customer_id])
+    lines: Mapped[list["ReturnLine"]] = relationship(
+        cascade="all, delete-orphan", order_by="ReturnLine.id"
+    )
+
+
+class ReturnLine(Base):
+    __tablename__ = "return_lines"
+    __table_args__ = (
+        UniqueConstraint("return_id", "order_item_id", name="uq_return_line_item"),
+        CheckConstraint("qty > 0", name="ck_return_line_qty"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    return_id: Mapped[int] = mapped_column(ForeignKey("return_requests.id", ondelete="CASCADE"), index=True)
+    order_item_id: Mapped[int] = mapped_column(ForeignKey("order_items.id"), index=True)
+    qty: Mapped[int] = mapped_column(Integer)
+
+    item: Mapped[OrderItem] = relationship()

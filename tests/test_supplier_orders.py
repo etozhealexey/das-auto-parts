@@ -15,7 +15,12 @@ from app.db import Base
 from app.models import Customer, Order, OrderItem
 from app.services import supplier_orders
 from app.services.pricing.autoeuro import AutoEuroProvider
-from app.services.pricing.base import PriceProviderError, SupplierOrderItem, SupplierOrderResult
+from app.services.pricing.base import (
+    OrderNotSubmitted,
+    PriceProviderError,
+    SupplierOrderItem,
+    SupplierOrderResult,
+)
 from app.services.pricing.demo import DemoProvider
 
 META = {"resource": "x", "version": "2", "section": "x", "parameters": {}, "date": "", "user_id": "1"}
@@ -62,9 +67,9 @@ async def test_create_order_posts_json_and_parses_accept():
         "delivery_key": "DK1", "payer_key": "PK1", "wait_all_goods": 1, "comment": "DAP-10001; ООО Тест",
         "stock_items": [{"offer_key": "OK1", "quantity": 2}, {"offer_key": "OK2", "quantity": 1, "comment": "срочно"}],
     }
-    # плательщик запрошен один раз на несколько заказов
+    # справочник проверяется перед каждой закупкой
     await provider.create_order([SupplierOrderItem(offer_key="OK1", quantity=1)])
-    assert len([c for c in calls if c.url.path.endswith("/get_payers/")]) == 1
+    assert len([c for c in calls if c.url.path.endswith("/get_payers/")]) == 2
     assert provider.payer_name == "ООО «Дас-Авто»"
     await provider.aclose()
 
@@ -130,7 +135,7 @@ def db():
             await session.flush()
             order = Order(
                 customer_id=customer.id, number="DAP-10001", status="new", total=Decimal(100),
-                contact_name="Юрий", phone="+79001234567", comment="к подъезду", created_at=datetime.now(UTC),
+                supplier_status="queued", contact_name="Юрий", phone="+79001234567", comment="к подъезду", created_at=datetime.now(UTC),
             )
             order.items.append(OrderItem(provider="autoeuro", offer_key="OK1", brand="TOYOTA", code="1", supplier_price=10, price=11.5, qty=2))
             order.items.append(OrderItem(provider="autoeuro", offer_key="OK2", brand="TOYOTA", code="2", supplier_price=10, price=11.5, qty=1))
@@ -188,7 +193,7 @@ def test_send_order_accepted(db, monkeypatch):
 def test_send_order_failure_then_retry(db, monkeypatch):
     factory, order_id = db
     monkeypatch.setattr(get_settings(), "supplier_orders_enabled", True)
-    failing = StubProvider(error=PriceProviderError("autoeuro недоступен"))
+    failing = StubProvider(error=OrderNotSubmitted("autoeuro недоступен"))
     rejecting = StubProvider(result=SupplierOrderResult(accepted=False, message="Предложение устарело"))
     ok = StubProvider(result=SupplierOrderResult(accepted=True, order_id="777"))
 
@@ -205,8 +210,8 @@ def test_send_order_failure_then_retry(db, monkeypatch):
             return (s1, m1, a1, s2, m2, sent, order.supplier_status, order.supplier_order_id, order.supplier_attempts)
 
     s1, m1, a1, s2, m2, sent, s3, oid, attempts = run(go())
-    assert (s1, a1) == ("failed", 1) and "недоступен" in m1
-    assert s2 == "failed" and m2 == "Предложение устарело"
+    assert (s1, a1) == ("retryable", 1) and "недоступен" in m1
+    assert s2 == "retryable" and m2 == "Предложение устарело"
     assert sent == 1 and s3 == "sent" and oid == "777" and attempts == 3
 
 
@@ -219,7 +224,7 @@ def test_resend_skips_exhausted_attempts(db, monkeypatch):
     async def go():
         async with factory() as session:
             order = await supplier_orders.load_order(session, order_id)
-            order.supplier_status = "failed"
+            order.supplier_status = "retryable"
             order.supplier_attempts = get_settings().supplier_orders_max_attempts
             await session.commit()
             return await supplier_orders.resend_pending(session)
@@ -247,3 +252,60 @@ def test_cancelled_order_is_not_sent(db, monkeypatch):
             assert order.supplier_attempts == 0
     run(scenario())
     assert provider.calls == []
+
+
+def test_uncertain_supplier_order_never_automatically_repeats(db, monkeypatch):
+    factory, order_id = db
+    monkeypatch.setattr(get_settings(), "supplier_orders_enabled", True)
+    supplier = StubProvider(error=PriceProviderError("response lost after acceptance"))
+    monkeypatch.setattr(supplier_orders, "get_pricing_service", lambda: type("S", (), {"provider": supplier})())
+
+    async def go():
+        async with factory() as session:
+            order = await supplier_orders.load_order(session, order_id)
+            await supplier_orders.send_order(session, order, supplier)
+            await supplier_orders.resend_pending(session)
+            assert order.supplier_status == "review"
+            assert len(supplier.calls) == 1
+
+    run(go())
+
+
+async def test_missing_explicit_payer_stops_purchase():
+    calls = []
+    provider = make_provider({"DATA": [{"order_id": 11, "result": True}]}, calls, payer_key="gone")
+    try:
+        with pytest.raises(PriceProviderError, match="плательщик"):
+            await provider.create_order([SupplierOrderItem(offer_key="OK", quantity=1)])
+        assert not any(request.url.path.endswith("/create_order/") for request in calls)
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.parametrize("status,attempts", [("pending", 0), ("failed", 1)])
+def test_legacy_dispatch_state_requires_manual_reconciliation(db, monkeypatch, status, attempts):
+    factory, order_id = db
+    monkeypatch.setattr(get_settings(), "supplier_orders_enabled", True)
+    provider = StubProvider(result=SupplierOrderResult(accepted=True, order_id="test-only"))
+
+    async def go():
+        async with factory() as session:
+            order = await supplier_orders.load_order(session, order_id)
+            order.supplier_status = status
+            order.supplier_attempts = attempts
+            await session.commit()
+            await supplier_orders.send_order(session, order, provider)
+            assert order.supplier_status == status
+            assert await supplier_orders.resend_pending(session) == 0
+    run(go())
+    assert not provider.calls
+
+
+async def test_demo_analog_is_confirmed_by_exact_article():
+    provider = DemoProvider()
+    offers = await provider.search_items("DENSO", "ABC")
+    analog = next(o for o in offers if o.cross_type is not None)
+    assert analog.offer_key == "demo-ABC-DENSO-cross"  # existing demo carts use this key
+    direct = await provider.search_items(analog.brand, analog.code, with_crosses=False)
+    match = next(o for o in direct if o.offer_key == analog.offer_key)
+    assert (match.brand, match.code, match.price, match.amount) == (analog.brand, analog.code, analog.price, analog.amount)

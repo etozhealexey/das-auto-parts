@@ -1,5 +1,7 @@
 """HTML-страницы."""
 
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 from sqlalchemy import func, select
@@ -9,11 +11,14 @@ from sqlalchemy.orm import selectinload
 from app.db import get_session
 from app.deps import get_current_customer, login_redirect
 from app.models import Customer, Estimate, NewsItem, Order, Promo, Vehicle
+from app.routers.api import refresh_limit
+from app.services.cart import delivery_range
 from app.services.pricelist import catalog
 from app.services.pricing import PriceProviderError, get_pricing_service
 from app.services.pricing.grouping import group_offers
 from app.templating import templates
 
+log = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -77,10 +82,13 @@ async def search(
     offers: list = []
     error: str | None = None
     if mode == "article" and q:
+        if refresh:
+            refresh_limit.check(request)
         try:
             offers = await get_pricing_service().search_by_code(session, q, force_refresh=refresh)
         except PriceProviderError as exc:
-            error = str(exc)
+            log.warning("Поиск временно недоступен: %s", exc)
+            error = "Не удалось получить предложения. Повторите поиск позже."
     elif mode in ("vin", "model") and q:
         error = "Подбор по VIN и по марке/модели будет подключён на следующем этапе."
     return render(
@@ -108,7 +116,7 @@ async def orders(
     if customer:
         items = (
             await session.scalars(
-                select(Order).where(Order.customer_id == customer.id).order_by(Order.created_at.desc())
+                select(Order).where(Order.customer_id == customer.id, Order.status != "draft").order_by(Order.created_at.desc())
             )
         ).all()
     return render(request, "orders.html", active="orders", customer=customer, orders=items)
@@ -127,11 +135,11 @@ async def order_detail(
     order = await session.scalar(
         select(Order)
         .options(selectinload(Order.items))
-        .where(Order.id == order_id, Order.customer_id == customer.id)
+        .where(Order.id == order_id, Order.customer_id == customer.id, Order.status != "draft")
     )
     if order is None:
         raise HTTPException(status_code=404, detail="Заказ не найден")
-    return render(request, "order_detail.html", active="orders", customer=customer, order=order, created=created)
+    return render(request, "order_detail.html", active="orders", customer=customer, order=order, created=created, delivery_range=delivery_range)
 
 
 @router.get("/promo", response_class=HTMLResponse)

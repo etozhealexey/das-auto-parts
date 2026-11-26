@@ -2,12 +2,14 @@
 при выдаче применяет ценовую политику (наценка, сдвиг сроков)."""
 
 import asyncio
+import hashlib
 import logging
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.config import Settings, get_settings
 from app.models import PriceOffer
@@ -25,6 +27,21 @@ from app.services.pricing.policy import PricePolicy
 log = logging.getLogger(__name__)
 
 EMPTY_MARKER = "__empty__"
+REFRESH_COOLDOWN = timedelta(seconds=30)
+
+
+def utc_timestamp(value):
+    return value.replace(tzinfo=value.tzinfo or UTC).astimezone(UTC) if value else None
+
+
+def latest_generation():
+    newer = aliased(PriceOffer)
+    return (
+        select(func.max(newer.fetched_at))
+        .where(newer.provider == PriceOffer.provider, newer.query_code == PriceOffer.query_code)
+        .correlate(PriceOffer)
+        .scalar_subquery()
+    )
 
 
 def dedupe_offers(offers: list[Offer]) -> list[Offer]:
@@ -62,6 +79,7 @@ class PricingService:
         self.provider = provider
         self.cache_ttl = cache_ttl
         self.policy = policy
+        self._refresh_locks = [asyncio.Lock() for _ in range(64)]
 
     async def search_by_code(
         self, session: AsyncSession, code: str, *, force_refresh: bool = False
@@ -78,11 +96,24 @@ class PricingService:
         if not query_code:
             return []
 
-        if not force_refresh:
-            cached = await self._load_cached(session, query_code)
+        ttl = REFRESH_COOLDOWN if force_refresh else self.cache_ttl
+        cached = await self._load_cached(session, query_code, ttl)
+        if cached is not None:
+            return cached
+        key = int.from_bytes(
+            hashlib.sha256(f"pricing:{self.provider.name}:{query_code}".encode()).digest()[:8],
+            signed=True,
+        )
+        async with self._refresh_locks[key % len(self._refresh_locks)]:
+            if session.get_bind().dialect.name == "postgresql":
+                # Across processes serialize even the first search (there is no row to lock).
+                await session.execute(select(func.pg_advisory_xact_lock(key)))
+            cached = await self._load_cached(session, query_code, ttl)
             if cached is not None:
                 return cached
+            return await self._refresh(session, query_code)
 
+    async def _refresh(self, session: AsyncSession, query_code: str) -> list[Offer]:
         brands: list[BrandMatch] = await self.provider.search_brands(query_code)
         if not brands:
             await self._store(session, query_code, [])
@@ -113,23 +144,17 @@ class PricingService:
         await self._store(session, query_code, offers)
         return offers
 
-    async def _load_cached(self, session: AsyncSession, query_code: str) -> list[Offer] | None:
-        fresh_after = datetime.now(UTC) - self.cache_ttl
-        latest = await session.scalar(
-            select(func.max(PriceOffer.fetched_at)).where(
-                PriceOffer.provider == self.provider.name, PriceOffer.query_code == query_code
-            )
-        )
-        if latest is None or latest < fresh_after:
+    async def _load_cached(self, session: AsyncSession, query_code: str, ttl: timedelta) -> list[Offer] | None:
+        fresh_after = datetime.now(UTC) - ttl
+        rows = (await session.scalars(
+            select(PriceOffer)
+            .where(PriceOffer.provider == self.provider.name, PriceOffer.query_code == query_code,
+                   PriceOffer.fetched_at >= fresh_after, PriceOffer.fetched_at == latest_generation())
+            .order_by(PriceOffer.id)
+        )).all()
+        if not rows:
             return None
-        rows = (
-            await session.scalars(
-                select(PriceOffer)
-                .where(PriceOffer.provider == self.provider.name, PriceOffer.query_code == query_code)
-                .order_by(PriceOffer.id)
-            )
-        ).all()
-        return [self._row_to_offer(r) for r in rows if r.offer_key != EMPTY_MARKER]
+        return dedupe_offers([self._row_to_offer(r) for r in rows if r.offer_key != EMPTY_MARKER])
 
     async def _store(self, session: AsyncSession, query_code: str, offers: list[Offer]) -> None:
         await session.execute(
@@ -162,9 +187,9 @@ class PricingService:
                     supplier=o.supplier,
                     warehouse=o.warehouse,
                     cross_type=o.cross_type,
-                    delivery_time=o.delivery_time,
-                    delivery_time_max=o.delivery_time_max,
-                    order_before=o.order_before,
+                    delivery_time=utc_timestamp(o.delivery_time),
+                    delivery_time_max=utc_timestamp(o.delivery_time_max),
+                    order_before=utc_timestamp(o.order_before),
                     rejects=Decimal(str(o.rejects)) if o.rejects is not None else None,
                     packing=o.packing,
                     unit=o.unit,
@@ -189,9 +214,9 @@ class PricingService:
             supplier=row.supplier,
             warehouse=row.warehouse,
             cross_type=row.cross_type,
-            delivery_time=row.delivery_time,
-            delivery_time_max=row.delivery_time_max,
-            order_before=row.order_before,
+            delivery_time=utc_timestamp(row.delivery_time),
+            delivery_time_max=utc_timestamp(row.delivery_time_max),
+            order_before=utc_timestamp(row.order_before),
             rejects=float(row.rejects) if row.rejects is not None else None,
             packing=row.packing,
             unit=row.unit,

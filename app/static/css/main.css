@@ -365,3 +365,29 @@ a.pager-link:hover{border-color:var(--steel);}
   .analog-detail{display:block;}
   .analog-detail-cell{display:block;padding:0!important;}
 }
+
+/* Заявки на возврат: модальная и самостоятельная формы. */
+.return-dialog{width:min(680px,calc(100vw - 24px));max-height:calc(100dvh - 32px);margin:auto;padding:24px;border:1px solid var(--line);border-radius:var(--radius);color:var(--ink);background:#fff;overflow:auto;}
+.return-dialog::backdrop{background:rgb(20 30 42 / .58);}
+.return-dialog .form>p{margin:0;}
+.return-dialog-heading{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:12px;}
+.return-dialog-heading h2{margin:0;font-size:22px;}
+.return-dialog-close{border:0;background:transparent;font:inherit;font-size:30px;cursor:pointer;min-width:44px;min-height:44px;}
+.return-dialog-close:focus-visible{outline:2px solid var(--orange);}
+.return-page{max-width:900px;}
+.return-page>.panel{padding:20px;margin-bottom:20px;}
+.return-item{display:flex;align-items:center;justify-content:space-between;gap:20px;padding:14px 0;border-bottom:1px solid var(--line);}
+.return-item>div{min-width:0;overflow-wrap:anywhere;}
+.return-item .field{flex:0 0 105px;}
+.return-form-error{color:var(--orange-dark);padding:10px;background:#fff3ed;border-radius:var(--radius);}
+.return-form-error[hidden]{display:none;}
+.return-text{white-space:pre-wrap;overflow-wrap:anywhere;}
+.return-page .form-actions,.return-dialog .form-actions,.checkout-alternatives{flex-wrap:wrap;}
+.checkout-alternatives .btn{white-space:normal;}
+@media(max-width:640px){
+ .return-dialog{padding:16px;}
+ .return-dialog-heading h2{font-size:19px;}
+ .return-item{gap:12px;}
+ .return-item .field{flex-basis:90px;}
+ .return-page .section-head{flex-wrap:wrap;}
+}

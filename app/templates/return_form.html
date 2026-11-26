@@ -1,0 +1,5 @@
+{% extends 'base.html' %}
+{% block title %}Заявка на возврат — {{ settings.site_name }}{% endblock %}
+{% block content %}
+<div class="wrap section return-page"><h1 class="page-title">Оформить возврат</h1><div class="panel">{% include 'partials/return_form.html' %}</div><a class="link" href="/orders">← Мои заказы</a></div>
+{% endblock %}

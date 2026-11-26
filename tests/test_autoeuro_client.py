@@ -236,14 +236,12 @@ async def test_samara_shift_one_hour(fake_api):
     await p.aclose()
 
 
-async def test_unknown_delivery_key_is_replaced_by_first(fake_api, caplog):
+async def test_missing_configured_delivery_fails_without_logging_key(fake_api, caplog):
     p = AutoEuroProvider(api_key=API_KEY, delivery_key="no-such-key", transport=fake_api.transport)
-    with caplog.at_level(logging.WARNING, logger="app.services.pricing.autoeuro"):
+    with caplog.at_level(logging.WARNING), pytest.raises(PriceProviderError, match="точка получения") as error:
         await p.search_items("TOYOTA", "0446533471")
-    assert p.delivery_key == DELIVERY_VORONEZH["delivery_key"]
-    assert p.delivery_name == DELIVERY_VORONEZH["delivery_name"]
-    assert fake_api.calls("search_items")[0].url.params["delivery_key"] == DELIVERY_VORONEZH["delivery_key"]
-    assert "no-such-key" in caplog.text and "берём первый" in caplog.text
+    assert not fake_api.calls("search_items")
+    assert "no-such-key" not in str(error.value) + caplog.text
     await p.aclose()
 
 

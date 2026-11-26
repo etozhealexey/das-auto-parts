@@ -2,11 +2,11 @@
 {% block title %}Мои заказы — {{ settings.site_name }}{% endblock %}
 {% block content %}
 <div class="wrap section" style="padding-top:28px;">
-  <h1 class="page-title">Мои заказы</h1>
+  <div class="section-head"><h1 class="page-title">Мои заказы</h1><a class="link" href="/returns">Мои заявки на возврат</a></div>
   <div class="panel" style="padding:0;">
     {% if orders %}
     <table class="table">
-      <thead><tr><th>Номер</th><th>Статус</th><th class="num">Дата</th><th class="num">Сумма</th></tr></thead>
+      <thead><tr><th>Номер</th><th>Статус</th><th class="num">Дата</th><th class="num">Сумма</th><th>Возврат</th></tr></thead>
       <tbody>
       {% for o in orders %}
         <tr>
@@ -14,6 +14,7 @@
           <td><span class="tag-pill orange">В работе</span></td>
           <td class="num">{{ o.created_at|date('%d.%m.%Y') }}</td>
           <td class="price">{{ o.total|money }}</td>
+          <td><a class="btn ghost small" href="/orders/{{ o.id }}/return" data-return-open>Оформить возврат</a></td>
         </tr>
       {% endfor %}
       </tbody>
@@ -21,4 +22,7 @@
     {% else %}<div class="empty">Заказов пока нет.</div>{% endif %}
   </div>
 </div>
+{% include 'partials/return_dialog.html' %}
 {% endblock %}
+
+{% block scripts %}<script src="{{ url_for('static', path='js/returns.js') }}"></script>{% endblock %}

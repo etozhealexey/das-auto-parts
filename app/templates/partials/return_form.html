@@ -1,0 +1,24 @@
+<form method="post" action="/orders/{{ order.id }}/return" class="form" data-return-form>
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="request_key" value="{{ values.request_key }}">
+  <p>Заказ <strong>{{ order.number }}</strong></p>
+  <p class="muted">Укажите количество у товаров, которые хотите вернуть. Для остальных оставьте 0.</p>
+  <p class="return-form-error" role="alert"{% if not error %} hidden{% endif %}>{{ error or '' }}</p>
+  <div class="return-items">
+    {% for item in order.items %}
+    <div class="return-item">
+      <div><strong>{{ item.brand }} {{ item.code }}</strong><div class="offer-name">{{ item.name or '' }}</div><div class="muted">Куплено: {{ item.qty }} · Доступно для заявки: {{ remaining[item.id] }}</div></div>
+      <label class="field"><span class="field-label">Количество</span><input type="number" name="qty_{{ item.id }}" min="0" max="{{ remaining[item.id] }}" step="1" value="{{ values.get('qty_' ~ item.id, '0') }}" aria-label="Количество для возврата {{ item.brand }} {{ item.code }}"{% if not remaining[item.id] or not can_submit %} disabled{% endif %}></label>
+    </div>
+    {% endfor %}
+  </div>
+  {% if can_submit %}
+  <label class="field"><span class="field-label">Причина возврата <i>*</i></span><textarea name="reason" rows="3" minlength="2" maxlength="1000" required placeholder="Опишите причину возврата">{{ values.reason }}</textarea></label>
+  <label class="field"><span class="field-label">Комментарий</span><textarea name="comment" rows="2" maxlength="2000">{{ values.comment }}</textarea></label>
+  <p class="muted">После рассмотрения заявки решение появится в разделе «Мои заявки на возврат».</p>
+  <div class="form-actions"><button type="submit" class="btn">Отправить заявку</button><a class="link" href="/returns">Мои заявки на возврат</a></div>
+  {% else %}
+  <p class="alert-box info">{% if order.status == 'cancelled' %}Заказ отменён. Заявка на возврат недоступна.{% else %}Все товары уже указаны в ранее отправленных или согласованных заявках.{% endif %}</p>
+  <a class="link" href="/returns">Мои заявки на возврат</a>
+  {% endif %}
+</form>

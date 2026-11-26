@@ -1,0 +1,189 @@
+{% extends 'dialog_base.html' if request.query_params.get('dialog') else 'base.html' %}
+{% from 'macros.html' import hidden,picker,pay with context %}
+{% block content %}
+  <div class="page-head">
+    <div>
+      <p class="eyebrow">{{ 'Ручной заказ' if meta and meta.manual else 'Заказ с сайта' }}</p>
+      <h1>{{ order.number }}</h1>
+    </div>
+    <div class="totals">
+      <span>Сумма<strong>{{ order.total|money }}</strong></span>
+      <span>
+        {{ 'Долг клиента' if balance>=0 else 'Аванс клиента' }}
+        <strong>{{ (balance if balance>=0 else -balance)|money }}</strong></span>
+    </div>
+  </div>
+  <form method="post" action="/crm/orders/{{ order.id }}" class="panel grid-form">
+    {{ hidden() }}
+    <input type="hidden" name="version" value="{{ meta.version if meta else 0 }}">
+    <label>Начало<input name="start" type="datetime-local" value="{{ start }}" required>
+    </label>
+    <label>Окончание<input name="end" type="datetime-local" value="{{ end }}" required>
+    </label>
+    <label>Статус<select name="status">
+        {% for key,label in statuses.items() if key != 'draft' or order.status == 'draft' %}
+          <option value="{{ key }}" {% if order.status==key %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Цвет карточки<select name="color">
+        <option value="">По статусу</option>
+        {% for value,label in [('#d44759','Красный'),('#75ad40','Зелёный'),('#31aabd','Голубой'),('#e7aa36','Жёлтый'),('#9169c8','Фиолетовый'),('#8b9099','Серый')] %}
+          <option value="{{ value }}" {% if meta and meta.color==value %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+        {% if meta and meta.color and meta.color not in ['#d44759','#75ad40','#31aabd','#e7aa36','#9169c8','#8b9099'] %}
+          <option value="{{ meta.color }}" selected>Текущий цвет</option>
+        {% endif %}
+      </select>
+    </label>
+    <div class="wide">Контрагент: <a href="/crm/customers/{{ order.customer_id }}">{{ order.customer.name }}</a>
+    </div>
+    <label>Контактное лицо<input name="contact_name" value="{{ order.contact_name or '' }}" maxlength="150">
+    </label>
+    <label>Телефон<input name="phone" value="{{ order.phone or '' }}" maxlength="50">
+    </label>
+    <label class="wide">Адрес доставки<input name="address" value="{{ order.address or '' }}" maxlength="2000">
+    </label>
+    {% if meta and meta.manual %}
+      <label>Скидка на товары, %<input type="number" name="discount" min="0" max="100" step="0.01" value="{{ meta.discount }}">
+      </label>
+    {% endif %}
+    <label class="wide">Комментарий<textarea name="comment" maxlength="2000">{{ order.comment or '' }}</textarea>
+    </label>
+    <div class="wide buttons">
+      <button>Сохранить заказ</button>
+      <a class="button light" href="#payment">Принять оплату</a>
+    </div>
+  </form>
+  {% if not meta or not meta.manual %}
+    <details class="panel" {% if order.supplier_status in ('review', 'failed', 'pending') %}open{% endif %}>
+      <summary>Передача поставщику</summary>
+      <p>{{ order.supplier_status }} · № {{ order.supplier_order_id or '—' }} · попыток {{ order.supplier_attempts }}</p>
+      {% if order.supplier_status in ('review', 'failed', 'pending') %}
+        <p class="form-error">Требуется сверка у поставщика по номеру заказа магазина {{ order.number }}. Автоматический повтор остановлен.</p>
+      {% endif %}
+      <p>{{ order.supplier_message or '' }}</p>
+      <p>Отмена на сайте не отменяет заказ у поставщика.</p>
+    </details>
+  {% endif %}
+  <section class="panel">
+    <h2>Товары</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Бренд / артикул / название</th>
+            <th>Поставщик</th>
+            <th>Закупка</th>
+            <th>Цена</th>
+            <th>Кол-во</th>
+            <th>Сумма</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for i in order.items %}
+            <tr>
+              <td>
+                <b>
+                  {{ i.brand }}
+                  {{ i.code }}</b>
+                <br>{{ i.name or '' }}</td>
+              <td>{{ i.supplier or '—' }}</td>
+              <td>{{ i.supplier_price|money }}</td>
+              <td>{{ i.price|money }}</td>
+              <td>{{ i.qty }}</td>
+              <td>{{ i.total|money }}</td>
+            </tr>
+            {% if meta and meta.manual and order.status not in ['done','shipped','cancelled'] %}
+              <tr>
+                <td colspan="6">
+                  <details>
+                    <summary>Изменить позицию</summary>
+                    <form method="post" action="/crm/orders/{{ order.id }}/lines/{{ i.id }}" class="inline">
+                      {{ hidden() }}
+                      <input type="hidden" name="version" value="{{ meta.version }}">
+                      <label>Количество<input name="qty" type="number" min="1" max="100000" value="{{ i.qty }}" required>
+                      </label>
+                      <label>Цена до скидки<input name="price" type="number" min="0" step="0.01" value="{{ line_meta[i.id].base_price }}" required>
+                      </label>
+                      <label>Закупка<input name="cost" type="number" min="0" step="0.01" value="{{ i.supplier_price }}" required>
+                      </label>
+                      <button name="action" value="save">Сохранить</button>
+                      <button class="danger light" name="action" value="delete" data-confirm="Удалить позицию из заказа?">Удалить</button>
+                    </form>
+                  </details></td>
+              </tr>
+            {% endif %}
+          {% else %}
+            <tr>
+              <td colspan="6">Добавьте товары в заказ</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <p class="right">
+      <strong>Итого: {{ order.total|money }}</strong></p>
+  </section>
+  {% if meta and meta.manual and order.status not in ['done','shipped','cancelled'] %}
+    <section class="panel">
+      <h2>Быстрый товар</h2>
+      <form method="post" action="/crm/orders/{{ order.id }}/lines" class="grid-form">
+        {{ hidden() }}
+        <input type="hidden" name="version" value="{{ meta.version }}">
+        <div class="wide">
+          {{ picker() }}
+        </div>
+        <label>Артикул<input name="code" maxlength="100">
+        </label>
+        <label>Бренд<input name="brand" maxlength="150">
+        </label>
+        <label class="wide">Название<input name="name" maxlength="300">
+        </label>
+        <label>Количество<input name="qty" type="number" min="1" max="100000" value="1" required>
+        </label>
+        <label>Цена до скидки, ₽<input name="price" type="number" min="0" max="9999999999.99" step="0.01" required>
+        </label>
+        <label>Закупочная цена, ₽<input name="cost" type="number" min="0" step="0.01" value="0">
+        </label>
+        <label>Откуда товар<select name="warehouse_id">
+            <option value="">Под заказ</option>
+            {% for w in warehouses %}
+              <option value="{{ w.id }}">{{ w.name }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <div class="wide">
+          <button>Добавить товар</button>
+          <p class="muted">Новый товар сохранится в справочнике. Товар со склада спишется при отгрузке или выполнении заказа.</p>
+        </div>
+      </form>
+    </section>
+  {% endif %}
+  <section class="panel" id="payment">
+    <h2>Принять оплату</h2>
+    {{ pay(order.customer_id,order.id) }}
+  </section>
+  <section class="panel">
+    <h2>Документы</h2>
+    <form method="post" action="/crm/orders/{{ order.id }}/documents" class="inline">
+      {{ hidden() }}
+      <input type="hidden" name="version" value="{{ meta.version if meta else 0 }}">
+      <select name="kind" aria-label="Документ">
+        <option value="invoice">Счёт на оплату</option>
+        <option value="invoice_qr">Счёт с QR</option>
+        <option value="upd">УПД · статус 2</option>
+        <option value="order">Заказ-наряд</option>
+      </select>
+      <button>Сформировать</button>
+      <a href="/crm/settings">Реквизиты</a>
+    </form>
+    <ul>
+      {% for d in documents %}
+        <li>
+          <a href="/crm/documents/{{ d.id }}">{{ d.snapshot.number }} · {{ d.snapshot.date }} · {{ {'invoice':'Счёт','invoice_qr':'Счёт с QR','upd':'УПД','order':'Заказ-наряд'}[d.kind] }}</a></li>
+      {% endfor %}
+    </ul>
+  </section>
+  <p class="muted">Покупатель видит статус «В работе».</p>
+{% endblock %}

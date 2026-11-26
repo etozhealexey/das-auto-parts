@@ -2,7 +2,6 @@
 {% block title %}Заказ {{ order.number }} — {{ settings.site_name }}{% endblock %}
 {% block content %}
 <div class="wrap section" style="padding-top:28px;">
-  {% if created %}<div class="alert-box info" style="margin-bottom:16px;">Заказ принят. Менеджер подтвердит наличие и сроки и выставит счёт.</div>{% endif %}
   <div class="section-head">
     <h1 class="page-title" style="margin:0;">Заказ {{ order.number }}</h1>
     <span class="tag-pill orange">В работе</span>
@@ -15,7 +14,7 @@
         {% for i in order.items %}
           <tr>
             <td><div class="offer-brand">{{ i.brand }}</div><div class="offer-code">{{ i.code }}</div><div class="offer-name">{{ i.name or '' }}</div></td>
-            <td class="num">{{ i.delivery_time|date('%d.%m') if i.delivery_time else '—' }}</td>
+            <td class="num">{{ delivery_range(i) }}</td>
             <td class="price">{{ i.price|money }}</td>
             <td class="num">{{ i.qty }}</td>
             <td class="price">{{ i.total|money }}</td>
@@ -31,8 +30,13 @@
       <div class="summary-row"><span>Контакт</span><b>{{ order.contact_name }}, {{ order.phone }}</b></div>
       {% if order.comment %}<div class="summary-row"><span>Комментарий</span><b>{{ order.comment }}</b></div>{% endif %}
       <div class="summary-row total"><span>Итого</span><b>{{ order.total|money }}</b></div>
+      <a class="btn ghost small" href="/orders/{{ order.id }}/return" data-return-open>Оформить возврат</a>
+      <a class="link" href="/returns">Мои заявки на возврат</a>
       <a class="link" href="/orders">← Все заказы</a>
     </div>
   </div>
 </div>
+{% include 'partials/return_dialog.html' %}
 {% endblock %}
+
+{% block scripts %}<script src="{{ url_for('static', path='js/returns.js') }}"></script>{% endblock %}

@@ -21,8 +21,9 @@
         {% if o.order_before %}<div class="offer-name">заказ до {{ o.order_before|date('%d.%m %H:%M') }}</div>{% endif %}
       {% else %}—{% endif %}
     </td>
-    <td class="price" data-label="Цена">{{ o.price|money }}</td>
+    <td class="price" data-label="Цена">{% if o.currency == 'RUB' %}{{ o.price|money }}{% else %}{{ '%.2f'|format(o.price) }} {{ o.currency }}{% endif %}</td>
     <td class="num offer-cart">
+      {% if o.can_order %}
       <div class="cart-control" role="group" aria-label="Корзина: {{ o.brand }} {{ o.code }}"
            data-provider="{{ provider }}" data-offer-key="{{ o.offer_key or '' }}"
            data-step="{{ o.packing if o.packing and o.packing > 0 else 1 }}" data-max="{{ [o.amount, 999]|min }}">
@@ -37,6 +38,7 @@
         </div>
         <span class="cart-control-error" role="status" hidden></span>
       </div>
+      {% else %}<span class="muted">Недоступно</span>{% endif %}
     </td>
   </tr>
 {% endfor %}

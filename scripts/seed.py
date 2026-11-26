@@ -8,7 +8,9 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, select
+from sqlalchemy.engine import make_url
 
+from app.config import get_settings
 from app.db import SessionLocal
 from app.models import Brand, Category, Customer, Estimate, NewsItem, Order, Promo, Vehicle
 from app.services.auth import hash_password
@@ -47,6 +49,15 @@ def slugify(name: str) -> str:
 
 
 async def seed() -> None:
+    settings = get_settings()
+    url = make_url(settings.database_url)
+    local_db = url.get_backend_name() == "sqlite" or (
+        url.get_backend_name() == "postgresql"
+        and url.host in ("127.0.0.1", "::1", "localhost")
+        and not {"host", "hostaddr", "service"}.intersection(url.query)
+    )
+    if settings.app_env != "local" or not local_db:
+        raise SystemExit("Демонстрационные данные разрешены только в локальной БД разработки")
     async with SessionLocal() as session:
         if not await session.scalar(select(func.count(Brand.id))):
             for i, name in enumerate(POPULAR):
@@ -122,15 +133,6 @@ async def seed() -> None:
                 Order(customer_id=customer.id, number="DAP-10198", status="done", total=41780, created_at=now - timedelta(days=20)),
             ])
             print("customer, vehicles: 5, estimates: 3, orders: 2")
-
-        # Демо-клиенту из старого сида добавляем логин, если его ещё нет
-        demo = await session.scalar(select(Customer).order_by(Customer.id).limit(1))
-        if demo is not None and not demo.password_hash:
-            demo.email = DEMO_EMAIL
-            demo.password_hash = hash_password(DEMO_PASSWORD)
-            demo.inn = demo.inn or "7811000000"
-            demo.contact_name = demo.contact_name or "Юрий Захаров"
-            print(f"demo login: {DEMO_EMAIL}")
 
         await session.commit()
     print("done")

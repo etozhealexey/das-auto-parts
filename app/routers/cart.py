@@ -5,6 +5,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.csrf import require_csrf
 from app.db import get_session
 from app.deps import get_cart_token, get_current_customer, login_redirect
 from app.models import Customer
@@ -18,6 +19,9 @@ router = APIRouter()
 
 
 def render(request: Request, template: str, status_code: int = 200, **context):
+    if template in ("checkout.html", "cart.html"):
+        context["cart_version"] = cart_service.cart_version(context["items"])
+        context["delivery_range"] = cart_service.delivery_range
     return templates.TemplateResponse(request, template, context, status_code=status_code)
 
 
@@ -71,7 +75,7 @@ async def api_cart_count(
     return {"count": await cart_service.cart_count(session, customer, token)}
 
 
-@router.post("/cart/add")
+@router.post("/cart/add", dependencies=[Depends(require_csrf)])
 async def cart_add(
     request: Request,
     session: AsyncSession = Depends(get_session),
@@ -87,7 +91,7 @@ async def cart_add(
             )
     except (ValidationError, ValueError) as exc:
         raise HTTPException(status_code=422, detail="Некорректные данные товара") from exc
-    token = get_cart_token(request)
+    token = None if customer else get_cart_token(request)
     try:
         await cart_service.add_to_cart(
             session, customer=customer, cart_token=token, provider=payload.provider,
@@ -115,7 +119,7 @@ async def cart_page(
     )
 
 
-@router.post("/cart/update")
+@router.post("/cart/update", dependencies=[Depends(require_csrf)])
 async def cart_update(
     request: Request,
     session: AsyncSession = Depends(get_session),
@@ -138,7 +142,7 @@ async def cart_update(
     return RedirectResponse("/cart", status_code=303)
 
 
-@router.post("/cart/remove")
+@router.post("/cart/remove", dependencies=[Depends(require_csrf)])
 async def cart_remove(
     request: Request,
     item_id: int = Form(...),
@@ -164,7 +168,7 @@ async def checkout_form(
     if not items:
         return RedirectResponse("/cart", status_code=303)
     values = {
-        "delivery_method": "pickup", "contact_name": customer.contact_name or "",
+        "delivery_method": "delivery", "contact_name": customer.contact_name or "",
         "phone": customer.phone or "", "address": "", "comment": "",
     }
     return render(
@@ -173,11 +177,12 @@ async def checkout_form(
     )
 
 
-@router.post("/checkout", response_class=HTMLResponse)
+@router.post("/checkout", dependencies=[Depends(require_csrf)], response_class=HTMLResponse)
 async def checkout_submit(
     request: Request,
     background: BackgroundTasks,
-    delivery_method: str = Form("pickup"),
+    cart_version: str = Form(""),
+    delivery_method: str = Form("delivery"),
     contact_name: str = Form(""),
     phone: str = Form(""),
     address: str = Form(""),
@@ -200,7 +205,7 @@ async def checkout_submit(
             total=cart_service.cart_total(items), values=form.__dict__, errors=errors, status_code=400,
         )
     try:
-        order = await cart_service.checkout(session, customer, form, get_pricing_service())
+        order = await cart_service.checkout(session, customer, form, get_pricing_service(), confirmed_version=cart_version)
     except CheckoutReview as exc:
         await session.rollback()
         await session.refresh(customer)
@@ -208,10 +213,12 @@ async def checkout_submit(
         return render(
             request, "checkout.html", active=None, customer=customer, items=items,
             total=cart_service.cart_total(items), values=form.__dict__, errors={},
-            checkout_messages=exc.messages, status_code=503 if exc.unavailable else 409,
+            checkout_messages=exc.messages, checkout_alternatives=exc.alternatives,
+            status_code=503 if exc.unavailable else 409,
         )
     except CartError:
         return RedirectResponse("/cart", status_code=303)
     # Заказ уходит поставщику после ответа клиенту; при сбое его дожмёт фоновый цикл
-    background.add_task(send_order_by_id, order.id)
+    if order.supplier_status == 'queued':
+        background.add_task(send_order_by_id, order.id)
     return RedirectResponse(f"/orders/{order.id}?created=1", status_code=303)

@@ -1,0 +1,23 @@
+# Для разработки: включить внутри http {} локального nginx.
+# Магазин: uvicorn app.main:app --host 127.0.0.1 --port 8000
+# CRM:     uvicorn crm.main:app --host 127.0.0.1 --port 8001
+# APP_ENV=local, SESSION_HTTPS_ONLY=false; одинаковые .env/SECRET_KEY/БД.
+server {
+    listen 127.0.0.1:8080;
+    server_name localhost 127.0.0.1;
+    client_max_body_size 2m;
+    location = /crm { return 302 /crm/$is_args$args; }
+    location /crm/ {
+        proxy_pass http://127.0.0.1:8001;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 120s;
+    }
+}

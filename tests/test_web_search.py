@@ -112,7 +112,8 @@ def test_search_page_renders_originals_and_analogs_with_markup(client):
 def test_search_page_shows_provider_error(failing_client):
     response = failing_client.get("/search", params={"q": "0446533471"})
     assert response.status_code == 200
-    assert "autoeuro: Превышен лимит запросов" in response.text
+    assert "Не удалось получить предложения" in response.text
+    assert "autoeuro: Превышен лимит запросов" not in response.text
     assert "Искомая деталь" not in response.text
 
 
@@ -145,5 +146,29 @@ def test_original_offer_highlights_and_accessible_expansion(monkeypatch):
         assert summary.index('data-offer-key="fast"') < summary.index('data-offer-key="cheap"')
         assert 'data-offer-key="middle"' not in summary
         assert all(f'data-offer-key="{key}"' in full for key in ('fast', 'cheap', 'middle'))
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_public_refresh_budget_is_shared_between_html_and_json(client, monkeypatch):
+    from app.rate_limit import RateLimit
+
+    limit = RateLimit(2, 60)
+    monkeypatch.setattr(api_module, "refresh_limit", limit)
+    monkeypatch.setattr(pages_module, "refresh_limit", limit)
+    assert client.get("/search?q=ONE&refresh=1").status_code == 200
+    assert client.get("/api/v1/search?code=TWO&refresh=1").status_code == 200
+    blocked = client.get("/search?q=THREE&refresh=1")
+    assert blocked.status_code == 429 and int(blocked.headers["Retry-After"]) > 0
+    assert client.get("/search?q=THREE").status_code == 200
+
+
+def test_foreign_currency_is_displayed_and_cannot_be_added(monkeypatch):
+    eur = make_offer(offer_key="EUR-key", price=100, currency="EUR", amount=5, cross_type=2)
+    client = make_client(monkeypatch, {"TOYOTA": [eur], "DAIHATSU": []})
+    try:
+        html = client.get("/search?q=ABC").text
+        assert "115.00 EUR" in html and "115.00 ₽" not in html
+        assert 'data-offer-key="EUR-key"' not in html
     finally:
         app.dependency_overrides.clear()

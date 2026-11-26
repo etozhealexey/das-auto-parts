@@ -1,0 +1,27 @@
+{% extends 'base.html' %}
+{% block title %}Возврат №{{ item.id }} — {{ settings.site_name }}{% endblock %}
+{% block content %}
+<div class="wrap section account-page return-page">
+  <h1 class="page-title">Заявка на возврат №{{ item.id }}</h1>
+  <div class="panel">
+    <p><strong>{{ return_statuses[item.status] }}</strong> · {{ item.created_at|date('%d.%m.%Y %H:%M') }}</p>
+    <p>Заказ <a class="link" href="{{ '/manager/orders/' if manager_view else '/orders/' }}{{ item.order_id }}">{{ item.order.number }}</a></p>
+    {% if manager_view %}<p>Клиент: <a class="link" href="/manager/customers/{{ item.customer_id }}">{{ item.customer.name }}</a> · {{ item.customer.contact_name or '' }} {{ item.customer.phone or '' }}</p>{% endif %}
+    <h3>Товары</h3>
+    {% for line in item.lines %}<div class="return-item"><div><strong>{{ line.item.brand }} {{ line.item.code }}</strong><div class="offer-name">{{ line.item.name or '' }}</div></div><strong>{{ line.qty }} шт.</strong></div>{% endfor %}
+    <h3>Причина возврата</h3><p class="return-text">{{ item.reason }}</p>
+    {% if item.comment %}<h3>Комментарий</h3><p class="return-text">{{ item.comment }}</p>{% endif %}
+    {% if item.manager_comment %}<h3>Ответ менеджера</h3><p class="return-text">{{ item.manager_comment }}</p>{% endif %}
+  </div>
+  {% if manager_view %}
+  <div class="panel"><h3>Рассмотрение заявки</h3>{% if error %}<p class="return-form-error" role="alert">{{ error }}</p>{% endif %}<form method="post" class="form">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label class="field"><span class="field-label">Статус</span><select name="status">{% for status in allowed_statuses %}<option value="{{ status }}"{% if status == values.get('status', item.status) %} selected{% endif %}>{{ return_statuses[status] }}</option>{% endfor %}</select></label>
+    <label class="field"><span class="field-label">Ответ клиенту (обязателен при отклонении)</span><textarea name="manager_comment" rows="3" maxlength="2000">{{ values.get('manager_comment', item.manager_comment or '') }}</textarea></label>
+    <p class="muted">Согласование заявки не проводит возврат денег и не меняет взаиморасчёты или заказ у поставщика.</p>
+    <button class="btn" type="submit">Сохранить решение</button>
+  </form></div>
+  {% endif %}
+  <a class="link" href="{{ '/manager/returns' if manager_view else '/returns' }}">← Все заявки на возврат</a>
+</div>
+{% endblock %}

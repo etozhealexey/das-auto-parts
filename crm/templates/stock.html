@@ -1,0 +1,78 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import pager with context %}
+{% block content %}
+  <div class="page-head">
+    <h1>Склад</h1>
+    <div class="buttons">
+      <a class="button" href="/crm/stock/new?kind=receipt">+ Поступление</a>
+      <a class="button light" href="/crm/stock/new?kind=adjustment">Корректировка</a>
+    </div>
+  </div>
+  <form class="toolbar">
+    <input name="q" value="{{ q }}" placeholder="Название или артикул" aria-label="Поиск остатков">
+    <button>Найти</button>
+  </form>
+  <div class="panel table-wrap">
+    <h2>Остатки</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Товар</th>
+          <th>Склад</th>
+          <th>Количество</th>
+          <th>Стоимость</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for s,p,w in items %}
+          <tr>
+            <td>
+              <a href="/crm/products/{{ p.id }}">
+                {{ p.brand }}
+                {{ p.code }} · {{ p.name }}</a></td>
+            <td>{{ w.name }}</td>
+            <td>{{ s.qty }}</td>
+            <td>{{ s.value|money }}</td>
+          </tr>
+        {% else %}
+          <tr>
+            <td colspan="4">Остатков нет</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="panel table-wrap">
+    <h2>Движения</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Документ</th>
+          <th>Тип</th>
+          <th>Дата</th>
+          <th>Основание</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for d in documents %}
+          <tr>
+            <td>
+              <a href="/crm/stock/{{ d.id }}">№{{ d.id }} · {{ d.reference }}</a></td>
+            <td>{{ stock_kinds[d.kind] }}</td>
+            <td>{{ d.created_at|date('%d.%m.%Y %H:%M') }}</td>
+            <td>
+              {{ d.comment }}
+              {% if d.order_id %}
+                <a href="/crm/orders/{{ d.order_id }}">Заказ</a>
+              {% endif %}</td>
+          </tr>
+        {% else %}
+          <tr>
+            <td colspan="4">Документов нет</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {{ pager(page,more) }}
+{% endblock %}

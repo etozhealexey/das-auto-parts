@@ -31,6 +31,7 @@ def test_initials():
     assert initials_from_name("Иван Петров") == "ИП"
     assert initials_from_name("ИП Сидоров") == "СИ"
     assert initials_from_name("autoparts") == "AU"
+    assert initials_from_name("ﬃ ﬃ") == "FFIF"
     assert initials_from_name("ООО") == "КЛ"
 
 
@@ -53,3 +54,11 @@ def test_validate_registration_errors():
         phone="+79001234567", password="longenough", password2="different",
     )
     assert mismatch == {"password2": "Пароли не совпадают"}
+
+
+def test_registration_rejects_fields_longer_than_persisted_columns():
+    errors = validate_registration(
+        company="А" * 201, inn="", contact_name="И" * 151, email="a" * 196 + "@b.ru",
+        phone="7" * 51, password="longenough", password2="longenough",
+    )
+    assert set(errors) == {"company", "contact_name", "email", "phone"}

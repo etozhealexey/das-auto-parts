@@ -1,0 +1,150 @@
+{% extends 'base.html' %}
+{% block content %}
+  <h1>Отчёты</h1>
+  <form class="toolbar">
+    <label>С<input type="date" name="from" value="{{ start }}" required>
+    </label>
+    <label>По<input type="date" name="to" value="{{ end }}" required>
+    </label>
+    <button>Показать</button>
+    <a class="button light" href="/crm/reports/export.csv?from={{ start }}&to={{ end }}">Скачать CSV</a>
+  </form>
+  <div class="metrics">
+    <article>
+      <span>Реализация за вычетом возвратов</span>
+      <strong>{{ revenue|money }}</strong>
+      <small>Отгружено заказов: {{ sold|length }}</small>
+    </article>
+    <article>
+      <span>Поступило в кассы</span>
+      <strong>{{ income|money }}</strong>
+    </article>
+    <article>
+      <span>Расход из касс</span>
+      <strong>{{ expense|money }}</strong>
+    </article>
+    <article>
+      <span>Наценка по заказам</span>
+      <strong>{{ '—' if missing_cost else (revenue-cost)|money }}</strong>
+      <small>{{ 'Не задана закупка у ' ~ missing_cost ~ ' позиций' if missing_cost else 'Продажи минус закупочная стоимость' }}</small>
+    </article>
+    <article>
+      <span>Закупки с учётом исправлений</span>
+      <strong>{{ purchases|money }}</strong>
+    </article>
+  </div>
+  <section class="panel">
+    <h2>Приход и расход по дням</h2>
+    <div class="chart" role="img" aria-label="График прихода и расхода за период">
+      {% for d in daily %}
+        <div class="chart-day" title="{{ d.day }}: приход {{ d.income|money }}, расход {{ d.expense|money }}">
+          <div class="bar-pair">
+            <i class="income" style="height:{{ (d.income/maximum*100)|float }}%"></i>
+            <i class="expense" style="height:{{ (d.expense/maximum*100)|float }}%"></i>
+          </div>
+          <small>{{ d.day.day }}</small>
+        </div>
+      {% endfor %}
+    </div>
+    <div class="legend">
+      <span>
+        <i class="income"></i>Приход</span>
+      <span>
+        <i class="expense"></i>Расход</span>
+    </div>
+  </section>
+  <div class="two-cols">
+    <section class="panel">
+      <h2>Текущие остатки денег</h2>
+      {% for a in accounts %}
+        <p class="spread">
+          <span>{{ a.name }}</span>
+          <b>{{ a.balance|money }}</b></p>
+      {% endfor %}
+      <p class="muted">Перемещения между кассами не считаются доходом или расходом.</p>
+    </section>
+    <section class="panel">
+      <h2>Текущие складские остатки</h2>
+      {% for name,qty,value in stocks %}
+        <p class="spread">
+          <span>{{ name }} · {{ qty }} шт.</span>
+          <b>{{ value|money }}</b></p>
+      {% endfor %}
+    </section>
+  </div>
+  <div class="panel table-wrap">
+    <h2>Заказы, созданные за период</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Статус</th>
+          <th>Количество</th>
+          <th>Сумма</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for status,count,total in order_stats %}
+          <tr>
+            <td>{{ statuses.get(status,status) }}</td>
+            <td>{{ count }}</td>
+            <td>{{ total|money }}</td>
+          </tr>
+        {% else %}
+          <tr>
+            <td colspan="3">Нет заказов за период</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="panel table-wrap">
+    <h2>Текущие долги и авансы контрагентов</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Контрагент</th>
+          <th>Долг</th>
+          <th>Аванс</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for c,b in balances %}
+          {% if b %}
+            <tr>
+              <td>
+                <a href="/crm/customers/{{ c.id }}">{{ c.name }}</a></td>
+              <td>{{ (b if b>0 else 0)|money }}</td>
+              <td>{{ (-b if b<0 else 0)|money }}</td>
+            </tr>
+          {% endif %}
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="panel table-wrap">
+    <h2>Текущие расчёты с поставщиками</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Поставщик</th>
+          <th>К оплате поставщику</th>
+          <th>Аванс поставщику</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for c,b in supplier_balances %}
+          <tr>
+            <td>
+              <a href="/crm/customers/{{ c.id }}">{{ c.name }}</a></td>
+            <td>{{ (b if b>0 else 0)|money }}</td>
+            <td>{{ (-b if b<0 else 0)|money }}</td>
+          </tr>
+        {% else %}
+          <tr>
+            <td colspan="3">Поступлений и оплат поставщикам пока нет</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+{% endblock %}

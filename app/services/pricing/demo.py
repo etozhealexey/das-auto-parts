@@ -26,6 +26,16 @@ def _seed(*parts: str) -> int:
     return int(digest[:8], 16)
 
 
+def _analog(brand: str, source_code: str, now: datetime, cross_type: int | None) -> Offer:
+    base_price = 300 + _seed(source_code, brand) % 4700
+    return Offer(
+        brand=brand, code=source_code + "X", name="Аналог: " + _DEMO_NAMES.get(brand, "Деталь"),
+        price=round(base_price * 0.72, 2), amount=5, is_stock=False, cross_type=cross_type,
+        delivery_time=now + timedelta(days=3), rejects=5.0,
+        offer_key=f"demo-{source_code}-{brand}-cross",
+    )
+
+
 class DemoProvider:
     name = "demo"
 
@@ -66,21 +76,12 @@ class DemoProvider:
                 offer_key=f"demo-{normalized}-{brand}-partner",
             ),
         ]
-        if with_crosses and brand != _DEMO_BRANDS[0]:
-            offers.append(
-                Offer(
-                    brand=brand,
-                    code=normalized + "X",
-                    name="Аналог: " + _DEMO_NAMES.get(brand, "Деталь"),
-                    price=round(base_price * 0.72, 2),
-                    amount=5,
-                    is_stock=False,
-                    cross_type=3,
-                    delivery_time=now + timedelta(days=3),
-                    rejects=5.0,
-                    offer_key=f"demo-{normalized}-{brand}-cross",
-                )
-            )
+        if brand != _DEMO_BRANDS[0]:
+            if normalized.endswith("X") and len(normalized) > 1:
+                # A direct search must also recognize analogs already in a saved cart.
+                offers.append(_analog(brand, normalized[:-1], now, cross_type=None))
+            if with_crosses:
+                offers.append(_analog(brand, normalized, now, cross_type=3))
         return offers
 
     async def create_order(

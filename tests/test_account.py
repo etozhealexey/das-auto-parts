@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import secrets
 from decimal import Decimal
 
 import pytest
@@ -9,6 +10,7 @@ from sqlalchemy import select
 
 from app.models import Customer, Estimate, Order, Payment, Vehicle
 from tests import test_cart_flow as fixtures
+from tests.helpers import shop_post
 
 checkout_provider = fixtures.checkout_provider
 client = fixtures.client
@@ -17,7 +19,7 @@ db_sessionmaker = fixtures.db_sessionmaker
 
 @pytest.fixture
 def signed_in(client):
-    client.post("/login", data={"email": "demo@test.ru", "password": "demo1234"})
+    shop_post(client, "/login", data={"email": "demo@test.ru", "password": "demo1234"})
     return client
 
 
@@ -150,21 +152,43 @@ def test_manager_payments_idempotency_reversal_and_balance(signed_in, db_session
     promote(db_sessionmaker)
     c = signed_in
     csrf = token(c, "/manager/customers/1")
-    values = {"csrf": csrf, "amount": "123.45", "reference": "ПП-1", "comment": "Поступление"}
+    values = {
+        "csrf": csrf,
+        "request_key": secrets.token_hex(16),
+        "amount": "123.45",
+        "reference": "ПП-1",
+        "comment": "Поступление",
+        "account_id": "1",
+        "article": "Оплата",
+    }
     assert c.post("/manager/customers/1/payments", data=values).status_code == 200
-    assert c.post("/manager/customers/1/payments", data=values).status_code == 409
+    assert (
+        c.post(
+            "/manager/customers/1/payments", data={**values, "request_key": secrets.token_hex(16)}
+        ).status_code
+        == 409
+    )
     page = c.get("/settlements")
     assert page.status_code == 200 and "Аванс" in page.text and "123.45 ₽" in page.text
     assert (
-        c.post("/manager/payments/1/reverse", data={"csrf": csrf, "reason": "Ошибка"}).status_code
+        c.post(
+            "/manager/payments/1/reverse",
+            data={"csrf": csrf, "request_key": secrets.token_hex(16), "reason": "Ошибка"},
+        ).status_code
         == 200
     )
     assert (
-        c.post("/manager/payments/1/reverse", data={"csrf": csrf, "reason": "Повтор"}).status_code
+        c.post(
+            "/manager/payments/1/reverse",
+            data={"csrf": csrf, "request_key": secrets.token_hex(16), "reason": "Повтор"},
+        ).status_code
         == 409
     )
     assert (
-        c.post("/manager/payments/2/reverse", data={"csrf": csrf, "reason": "Повтор"}).status_code
+        c.post(
+            "/manager/payments/2/reverse",
+            data={"csrf": csrf, "request_key": secrets.token_hex(16), "reason": "Повтор"},
+        ).status_code
         == 409
     )
 
@@ -201,7 +225,18 @@ def test_manager_internal_status_hidden_from_customer(signed_in, db_sessionmaker
     csrf = token(c, "/manager/orders/1")
     assert "PRIVATE FAILURE" in c.get("/manager/orders/1").text
     assert (
-        c.post("/manager/orders/1", data={"csrf": csrf, "status": "cancelled"}).status_code == 200
+        c.post(
+            "/manager/orders/1",
+            data={
+                "csrf": csrf,
+                "request_key": secrets.token_hex(16),
+                "status": "cancelled",
+                "version": "0",
+                "start": "2026-11-26T09:00",
+                "end": "2026-11-26T18:00",
+            },
+        ).status_code
+        == 200
     )
     assert "В работе" in c.get("/orders/1").text
     assert "Исключён из расчёта" in c.get("/settlements").text

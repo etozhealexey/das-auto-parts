@@ -1,0 +1,68 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import hidden with context %}
+{% block content %}
+  <div class="page-head">
+    <h1>{{ stock_kinds[item.kind] }} №{{ item.id }}</h1>
+    <a class="button light" href="/crm/stock">К складу</a>
+  </div>
+  <section class="panel">
+    <p>{{ item.created_at|date('%d.%m.%Y %H:%M') }} · {{ warehouse.name }}</p>
+    <p>Документ: {{ item.reference }} · Счёт-фактура: {{ item.invoice or '—' }}</p>
+    {% if party %}
+      <p>Контрагент: <a href="/crm/customers/{{ party.id }}">{{ party.name }}</a></p>
+    {% endif %}
+    <p class="preline">{{ item.comment }}</p>
+  </section>
+  <div class="panel table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Артикул</th>
+          <th>Товар</th>
+          <th>Количество (±)</th>
+          <th>Стоимость (±)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for line,p in lines %}
+          <tr>
+            <td>
+              {{ p.brand }}
+              {{ p.code }}</td>
+            <td>{{ p.name }}</td>
+            <td>{{ line.qty }}</td>
+            <td>{{ line.value|money }}</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <p class="right">Итого: <b>{{ total|money }}</b></p>
+  </div>
+  {% if item.correction_of %}
+    <p>
+      <a href="/crm/stock/{{ item.correction_of }}">Накладная №{{ item.correction_of }}</a> · изменение расчётов с поставщиком {{ supplier_total|money }}</p>
+  {% endif %}
+  {% if item.kind == 'receipt' %}
+    <section class="panel">
+      <h2>Исправление накладной</h2>
+      <form method="post" action="/crm/stock/{{ item.id }}/correct" class="grid-form">
+        {{ hidden() }}
+        <input type="hidden" name="version" value="{{ correction_version }}">
+        {% for line, product in lines %}
+          {% set available = line.qty - corrected.get(product.id, 0) %}
+          <label>
+            {{ product.brand }}
+            {{ product.code }} · уменьшить на (доступно {{ available }} шт.)
+            <input type="number" name="qty_{{ line.id }}" min="0" max="{{ available }}" value="0">
+          </label>
+        {% endfor %}
+        <label class="wide">Причина исправления<input name="reason" maxlength="500" required>
+        </label>
+        <div class="wide">
+          <button>Уменьшить поступление и долг поставщику</button>
+        </div>
+      </form>
+      <p class="muted">Долг уменьшается по цене накладной, склад списывается по средней стоимости. Дополнительное поступление оформляется новой накладной.</p>
+    </section>
+  {% endif %}
+{% endblock %}

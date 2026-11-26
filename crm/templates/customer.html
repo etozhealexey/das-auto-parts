@@ -1,0 +1,162 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import hidden,party_fields,pay with context %}
+{% block content %}
+  <div class="page-head">
+    <h1>{{ client.name }}</h1>
+    <a class="button" data-dialog href="/crm/orders/new?customer_id={{ client.id }}">+ Заказ</a>
+  </div>
+  <details class="panel">
+    <summary>Реквизиты и контакты</summary>
+    <form method="post" action="/crm/customers/{{ client.id }}" class="grid-form">
+      {{ hidden() }}
+      <input type="hidden" name="version" value="{{ profile.version if profile else 0 }}">
+      {{ party_fields(client,profile) }}
+      <div class="wide">
+        <button>Сохранить</button>
+        {% if client.email %}
+          <p class="muted">Аккаунт на сайте: {{ client.email }}</p>
+        {% endif %}
+      </div>
+    </form>
+  </details>
+  <div class="metrics">
+    <article>
+      <span>Заказы с учётом возвратов</span>
+      <strong>{{ charged|money }}</strong>
+    </article>
+    <article>
+      <span>Оплачено</span>
+      <strong>{{ paid|money }}</strong>
+    </article>
+    <article>
+      <span>{{ 'К оплате' if balance>=0 else 'Аванс' }}</span>
+      <strong>{{ (balance if balance>=0 else -balance)|money }}</strong>
+    </article>
+  </div>
+  <section class="panel">
+    <h2>Принять оплату</h2>
+    {{ pay(client.id) }}
+  </section>
+  <section class="panel table-wrap">
+    <h2>История заказов</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Заказ</th>
+          <th>Дата</th>
+          <th>Статус</th>
+          <th>Сумма</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for o in account_orders %}
+          <tr>
+            <td>
+              <a data-dialog href="/crm/orders/{{ o.id }}">{{ o.number }}</a></td>
+            <td>{{ o.created_at|date('%d.%m.%Y') }}</td>
+            <td>{{ statuses.get(o.status,o.status) }}</td>
+            <td>{{ o.total|money }}</td>
+          </tr>
+        {% else %}
+          <tr>
+            <td colspan="4">Заказов нет</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <p class="muted">Черновики и отменённые заказы не начисляют долг.</p>
+  </section>
+  {% if credits %}
+    <section class="panel">
+      <h2>Фактические возвраты</h2>
+      {% for c, r in credits %}
+        <p>
+          <a href="/crm/returns/{{ r.id }}">Заявка №{{ r.id }}</a> · {{ c.created_at|date('%d.%m.%Y') }}
+          · {{ 'Сторно' if c.reversal_of else 'Возврат' }} · изменение начисления {{ (-c.qty * c.price)|money }}</p>
+      {% endfor %}
+    </section>
+  {% endif %}
+  <section class="panel table-wrap">
+    <h2>Оплаты и корректировки</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Документ</th>
+          <th>Дата</th>
+          <th>Сумма</th>
+          <th>Комментарий</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for p in payments %}
+          <tr>
+            <td>{{ p.reference }}</td>
+            <td>{{ p.created_at|date('%d.%m.%Y') }}</td>
+            <td>{{ p.amount|money }}</td>
+            <td>{{ p.comment or '' }}</td>
+            <td>
+              {% if not p.reversal_of and p.id not in payments|map(attribute='reversal_of')|list %}
+                <form method="post" action="/crm/payments/{{ p.id }}/reverse" class="inline">
+                  {{ hidden() }}
+                  <input name="reason" placeholder="Причина сторно" aria-label="Причина сторно" maxlength="500" required>
+                  <button class="light danger">Сторнировать</button>
+                </form>
+              {% else %}Сторно{% endif %}</td>
+          </tr>
+        {% else %}
+          <tr>
+            <td colspan="5">Оплат нет</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+  {% if supplier_receipts or supplier_cash %}
+    <section class="panel">
+      <h2>Расчёты с поставщиком</h2>
+      <div class="metrics">
+        <article>
+          <span>Получено товаров</span>
+          <strong>{{ supplier_charged|money }}</strong>
+        </article>
+        <article>
+          <span>Оплачено поставщику</span>
+          <strong>{{ supplier_paid|money }}</strong>
+        </article>
+        <article>
+          <span>{{ 'К оплате поставщику' if supplier_balance>=0 else 'Аванс поставщику' }}</span>
+          <strong>{{ (supplier_balance if supplier_balance>=0 else -supplier_balance)|money }}</strong>
+        </article>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Поступление</th>
+              <th>Дата</th>
+              <th>Сумма</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for d,total in supplier_receipts %}
+              <tr>
+                <td>
+                  <a href="/crm/stock/{{ d.id }}">{{ d.reference }}</a></td>
+                <td>{{ d.created_at|date('%d.%m.%Y') }}</td>
+                <td>{{ total|money }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <h3>Оплаты и возвраты поставщика</h3>
+      {% for e in supplier_cash %}
+        <p>{{ e.created_at|date('%d.%m.%Y') }} · {{ e.reference }} · {{ 'Оплата' if e.kind=='expense' else 'Возврат денег' }} · {{ e.amount|money }}</p>
+      {% else %}
+        <p>Оплат пока нет</p>
+      {% endfor %}
+      <a class="button light" href="/crm/money">Учесть оплату поставщику</a>
+    </section>
+  {% endif %}
+{% endblock %}

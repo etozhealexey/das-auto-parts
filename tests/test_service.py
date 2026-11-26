@@ -5,6 +5,7 @@
 
 from datetime import timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
@@ -105,11 +106,14 @@ class FakeSession:
         self.executed: list = []
         self.commits = 0
 
+    def get_bind(self):
+        return SimpleNamespace(dialect=SimpleNamespace(name='sqlite'))
+
     async def scalar(self, stmt):
         return None
 
     async def scalars(self, stmt):
-        raise AssertionError("при пустом кэше строки не читаются")
+        return SimpleNamespace(all=list)
 
     async def execute(self, stmt):
         self.executed.append(stmt)
@@ -255,18 +259,33 @@ async def test_all_brands_failing_with_unexpected_error_is_wrapped(session):
         await service.search_by_code(session, "0446533471")
 
 
-async def test_force_refresh_skips_cache_lookup(session):
-    calls = []
+async def test_cache_reads_only_latest_snapshot_and_coalesces_refresh():
+    from datetime import UTC, datetime
 
-    async def scalar(stmt):
-        calls.append(stmt)
+    from sqlalchemy import update
 
-    session.scalar = scalar
-    service, _ = make_service({"TOYOTA": [], "DAIHATSU": []})
-    await service.search_by_code(session, "0446533471", force_refresh=True)
-    assert calls == []
-    await service.search_by_code(session, "0446533471")
-    assert len(calls) == 1
+    from tests.pricelist_samples import sqlite_sessionmaker
+
+    service, provider = make_service({"TOYOTA": [make_offer(offer_key="current")], "DAIHATSU": []})
+    async with sqlite_sessionmaker() as factory:
+        async with factory() as session:
+            first = await service.search_by_code(session, "ABC")
+            # A historical duplicate generation also contained a now-withdrawn offer.
+            session.add(PriceOffer(provider="fake", query_code="ABC", brand="TOYOTA", code="ABC",
+                                   price=50, amount=1, offer_key="withdrawn",
+                                   fetched_at=datetime.now(UTC) - timedelta(minutes=1)))
+            await session.commit()
+        for force in (False, True):
+            async with factory() as session:
+                hit = await service.search_by_code(session, "ABC", force_refresh=force)
+                assert [o.offer_key for o in hit] == [first[0].offer_key]
+        assert len(provider.brand_queries) == 1
+        async with factory() as session:
+            await session.execute(update(PriceOffer).where(PriceOffer.offer_key == "current").values(
+                fetched_at=datetime.now(UTC) - timedelta(seconds=40)))
+            await session.commit()
+            await service.search_by_code(session, "ABC", force_refresh=True)
+        assert len(provider.brand_queries) == 2
 
 
 def test_row_to_offer_round_trip():

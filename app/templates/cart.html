@@ -21,10 +21,11 @@
               <div class="offer-name">{{ i.name or '' }}</div>
               <div class="offer-name">{% if i.is_stock %}<span class="tag-pill green">В наличии</span>{% else %}<span class="tag-pill orange">Под заказ</span>{% endif %}</div>
             </td>
-            <td class="num">{{ i.delivery_time|date('%d.%m') if i.delivery_time else '—' }}</td>
+            <td class="num">{{ delivery_range(i) }}</td>
             <td class="price">{{ i.price|money }}</td>
             <td class="num">
               <form method="post" action="/cart/update" class="qty-form">
+                <input type="hidden" name="csrf" value="{{ csrf }}">
                 <input type="hidden" name="item_id" value="{{ i.id }}">
                 <input type="number" name="qty" value="{{ i.qty }}" min="0" max="999" class="qty-input" aria-label="Количество">
                 <button type="submit" class="btn ghost small">OK</button>
@@ -33,6 +34,7 @@
             <td class="price">{{ i.total|money }}</td>
             <td class="num">
               <form method="post" action="/cart/remove">
+                <input type="hidden" name="csrf" value="{{ csrf }}">
                 <input type="hidden" name="item_id" value="{{ i.id }}">
                 <button type="submit" class="link-btn" title="Удалить">✕</button>
               </form>

@@ -1,19 +1,23 @@
 """Корзина и оформление заказа."""
 
+import hashlib
+import json
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC
 from decimal import Decimal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select, update
+from sqlalchemy import false, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.models import CartItem, Customer, Order, OrderItem, PriceOffer
 from app.services.pricing.base import PriceProviderError, normalize_code
 from app.services.pricing.policy import PricePolicy
-from app.services.pricing.service import PricingService
+from app.services.pricing.service import PricingService, latest_generation, utc_timestamp
+from app.services.supplier_orders import DISABLED_MESSAGE
 
 MAX_QTY = 999
 
@@ -23,10 +27,11 @@ class CartError(Exception):
 
 
 class CheckoutReview(CartError):
-    def __init__(self, messages: list[str], *, unavailable: bool = False):
+    def __init__(self, messages: list[str], *, unavailable: bool = False, alternatives=None):
         super().__init__("Проверьте изменения перед оформлением")
         self.messages = messages
         self.unavailable = unavailable
+        self.alternatives = alternatives or []
 
 
 def _delivery_day(value):
@@ -38,17 +43,36 @@ def _delivery_day(value):
     ).date()
 
 
+def delivery_range(item) -> str:
+    first = _delivery_day(item.delivery_time)
+    last = _delivery_day(item.delivery_time_max)
+    dates = dict.fromkeys(day.strftime("%d.%m.%Y") for day in (first, last) if day)
+    return " – ".join(dates) or "уточняется"
+
+
+def cart_version(items: list[CartItem]) -> str:
+    rows = [
+        [i.id, i.customer_id, i.provider, i.offer_key, i.brand, i.code,
+         i.qty, str(Decimal(str(i.price)).quantize(Decimal("0.01"))), delivery_range(i)]
+        for i in sorted(items, key=lambda item: item.id)
+    ]
+    return hashlib.sha256(json.dumps(rows, ensure_ascii=False).encode()).hexdigest()
+
+
 async def recheck_items(items: list[CartItem], pricing: PricingService) -> list[str]:
     """Только свежие предложения; не подменять исчезнувший ключ другим складом."""
+    totals = Counter()
+    for item in items:
+        totals[item.provider, item.offer_key] += item.qty
     found = {}
     messages = []
     updates = []
-    blocked = False
+    alternatives = {}
     for item in items:
         label = f"{item.brand} {item.code}"
         if item.provider != pricing.provider.name:
             messages.append(f"{label}: источник предложения изменился. Выберите товар заново.")
-            blocked = True
+            alternatives[(item.brand, item.code)] = {"brand": item.brand, "code": item.code}
             continue
         key = (item.brand.upper(), normalize_code(item.code))
         if key not in found:
@@ -66,44 +90,45 @@ async def recheck_items(items: list[CartItem], pricing: PricingService) -> list[
                    and normalize_code(o.code) == normalize_code(item.code)]
         if len(matches) != 1:
             messages.append(f"{label}: предложение больше недоступно. Выберите товар заново.")
-            blocked = True
+            alternatives[(item.brand, item.code)] = {"brand": item.brand, "code": item.code}
             continue
         raw = matches[0]
         if raw.currency != "RUB" or not Decimal(str(raw.price)).is_finite() or raw.price <= 0:
             messages.append(f"{label}: поставщик не подтвердил корректную цену.")
-            blocked = True
+            alternatives[(item.brand, item.code)] = {"brand": item.brand, "code": item.code}
             continue
-        if raw.amount < item.qty:
-            messages.append(f"{label}: доступно {max(0, raw.amount)} шт., в корзине {item.qty} шт. "
+        quantity = totals[item.provider, item.offer_key]
+        available = max(0, min(raw.amount, MAX_QTY))
+        if quantity > available:
+            messages.append(f"{label}: доступно {available} шт., в корзине {quantity} шт. "
                             "Измените количество или удалите позицию в корзине.")
-            blocked = True
+            alternatives[(item.brand, item.code)] = {"brand": item.brand, "code": item.code}
             continue
-        if raw.packing > 1 and item.qty % raw.packing:
+        if raw.packing > 1 and quantity % raw.packing:
             messages.append(f"{label}: количество должно быть кратно {raw.packing}. "
                             "Измените количество в корзине.")
-            blocked = True
+            alternatives[(item.brand, item.code)] = {"brand": item.brand, "code": item.code}
             continue
         offer = pricing.policy.apply(raw)
         price = Decimal(str(offer.price))
         if price != item.price:
             messages.append(f"{label}: цена изменилась с {item.price:.2f} ₽ на {price:.2f} ₽ за шт.")
-        if _delivery_day(offer.delivery_time) != _delivery_day(item.delivery_time):
-            day = _delivery_day(offer.delivery_time)
-            messages.append(f"{label}: новый срок поставки — "
-                            + (day.strftime("%d.%m.%Y") if day else "уточняется") + ".")
+        if delivery_range(offer) != delivery_range(item):
+            messages.append(f"{label}: новый срок поставки — {delivery_range(offer)}.")
         updates.append((item, offer, price))
-    if blocked:
-        raise CheckoutReview(messages)
+    if alternatives:
+        raise CheckoutReview(messages, alternatives=list(alternatives.values()))
     for item, offer, price in updates:
         item.price = price
         item.supplier_price = Decimal(str(offer.supplier_price))
-        item.delivery_time = offer.delivery_time
+        item.delivery_time = utc_timestamp(offer.delivery_time)
+        item.delivery_time_max = utc_timestamp(offer.delivery_time_max)
     return messages
 
 
 @dataclass(frozen=True)
 class CheckoutForm:
-    delivery_method: str  # pickup | delivery
+    delivery_method: str  # Для новых заказов только delivery
     contact_name: str
     phone: str
     address: str = ""
@@ -111,21 +136,27 @@ class CheckoutForm:
 
     def validate(self) -> dict[str, str]:
         errors: dict[str, str] = {}
-        if self.delivery_method not in ("pickup", "delivery"):
-            errors["delivery_method"] = "Выберите способ получения"
-        if self.delivery_method == "delivery" and len(self.address.strip()) < 5:
+        if self.delivery_method != "delivery":
+            errors["delivery_method"] = "Доступна только доставка по адресу"
+        if len(self.address.strip()) < 5:
             errors["address"] = "Укажите адрес доставки"
         if len(self.contact_name.strip()) < 2:
             errors["contact_name"] = "Укажите контактное лицо"
         if len("".join(ch for ch in self.phone if ch.isdigit())) < 10:
             errors["phone"] = "Укажите телефон"
+        if len(self.contact_name.strip()) > 150:
+            errors['contact_name'] = 'Контактное лицо — не более 150 символов'
+        if len(self.phone.strip()) > 50:
+            errors['phone'] = 'Телефон — не более 50 символов'
         return errors
 
 
 def _owner_filter(customer: Customer | None, cart_token: str | None):
     if customer is not None:
-        return CartItem.customer_id == customer.id
-    return CartItem.cart_token == cart_token
+        owner = CartItem.customer_id == customer.id
+    else:
+        owner = CartItem.customer_id.is_(None) & (CartItem.cart_token == cart_token)
+    return owner & CartItem.merged_into_id.is_(None)
 
 
 async def get_cart_items(
@@ -151,6 +182,19 @@ def cart_total(items: list[CartItem]) -> Decimal:
     return sum((Decimal(str(i.price)) * i.qty for i in items), Decimal(0))
 
 
+async def _lock_cart(session, customer, cart_token):
+    """Lock the owner even when the cart has no rows. All mutations take this lock first."""
+    if session.get_bind().dialect.name == "sqlite":
+        # SQLite has no row locks. Start a write transaction before reading the cart.
+        await session.execute(update(CartItem).where(false()).values(qty=CartItem.qty))
+        return
+    if customer is not None:
+        await session.execute(select(Customer.id).where(Customer.id == customer.id).with_for_update())
+    if cart_token:
+        key = int.from_bytes(hashlib.sha256(("guest-cart:" + cart_token).encode()).digest()[:8], signed=True)
+        await session.execute(select(func.pg_advisory_xact_lock(key)))
+
+
 async def add_to_cart(
     session: AsyncSession,
     *,
@@ -166,8 +210,10 @@ async def add_to_cart(
         raise CartError("Количество должно быть от 1 до 999")
     if customer is None and not cart_token:
         raise CartError("Нет сессии корзины")
+    await _lock_cart(session, customer, None if customer else cart_token)
     lookup = select(PriceOffer).where(
-        PriceOffer.provider == provider, PriceOffer.offer_key == offer_key
+        PriceOffer.provider == provider, PriceOffer.offer_key == offer_key,
+        PriceOffer.fetched_at == latest_generation(),
     )
     if session.get_bind().dialect.name == "postgresql":
         # Компактный индекс вместо сканирования всего кэша. Полный ключ выше
@@ -178,21 +224,29 @@ async def add_to_cart(
     )
     if row is None:
         raise CartError("Предложение устарело. Повторите поиск и добавьте товар заново")
-    offer = policy.apply(PricingService._row_to_offer(row))
+    raw = PricingService._row_to_offer(row)
+    if not raw.can_order or qty % max(1, raw.packing):
+        raise CartError('Предложение недоступно для заказа в этом количестве')
+    offer = policy.apply(raw)
 
     existing = await session.scalar(
         select(CartItem).where(
             _owner_filter(customer, cart_token), CartItem.provider == provider, CartItem.offer_key == offer_key
-        ).with_for_update()
+        ).with_for_update().execution_options(populate_existing=True)
     )
     if existing is not None:
-        existing.qty = min(existing.qty + qty, MAX_QTY)
+        if existing.qty + qty > min(raw.amount, MAX_QTY):
+            raise CartError('Недостаточно товара для выбранного количества')
+        existing.qty += qty
         existing.price = Decimal(str(offer.price))
         existing.supplier_price = Decimal(str(offer.supplier_price))
-        existing.delivery_time = offer.delivery_time
+        existing.delivery_time = utc_timestamp(offer.delivery_time)
+        existing.delivery_time_max = utc_timestamp(offer.delivery_time_max)
         await session.commit()
         return existing
 
+    if qty > raw.amount:
+        raise CartError('Недостаточно товара для выбранного количества')
     item = CartItem(
         customer_id=customer.id if customer else None,
         cart_token=None if customer else cart_token,
@@ -206,7 +260,8 @@ async def add_to_cart(
         supplier_price=Decimal(str(offer.supplier_price)),
         price=Decimal(str(offer.price)),
         qty=qty,
-        delivery_time=offer.delivery_time,
+        delivery_time=utc_timestamp(offer.delivery_time),
+        delivery_time_max=utc_timestamp(offer.delivery_time_max),
     )
     session.add(item)
     await session.commit()
@@ -218,6 +273,7 @@ async def set_qty(
 ) -> None:
     if customer is None and not cart_token:
         raise CartError("Позиция не найдена")
+    await _lock_cart(session, customer, None if customer else cart_token)
     item = await session.scalar(
         select(CartItem).where(CartItem.id == item_id, _owner_filter(customer, cart_token))
         .with_for_update()
@@ -241,14 +297,15 @@ async def merge_cart_on_login(session: AsyncSession, customer: Customer, cart_to
     """После входа анонимная корзина переезжает к клиенту; одинаковые предложения складываются."""
     if not cart_token:
         return
+    await _lock_cart(session, customer, cart_token)
     anon_items = list(
-        (await session.scalars(select(CartItem).where(CartItem.cart_token == cart_token))).all()
+        (await session.scalars(select(CartItem).where(_owner_filter(None, cart_token)))).all()
     )
     if not anon_items:
         return
     own = {
         (i.provider, i.offer_key): i
-        for i in (await session.scalars(select(CartItem).where(CartItem.customer_id == customer.id))).all()
+        for i in (await session.scalars(select(CartItem).where(_owner_filter(customer, None)))).all()
     }
     for item in anon_items:
         twin = own.get((item.provider, item.offer_key))
@@ -262,26 +319,30 @@ async def merge_cart_on_login(session: AsyncSession, customer: Customer, cart_to
 
 
 async def checkout(
-    session: AsyncSession, customer: Customer, form: CheckoutForm, pricing: PricingService
+    session: AsyncSession, customer: Customer, form: CheckoutForm, pricing: PricingService, *, confirmed_version: str
 ) -> Order:
     """Создать заказ из корзины клиента и очистить корзину."""
-    # Сериализовать повторные подтверждения одного клиента до создания заказа.
-    await session.execute(select(Customer.id).where(Customer.id == customer.id).with_for_update())
+    await _lock_cart(session, customer, None)
     items = list((await session.scalars(
-        select(CartItem).where(CartItem.customer_id == customer.id)
+        select(CartItem).where(_owner_filter(customer, None))
         .order_by(CartItem.id).with_for_update().execution_options(populate_existing=True)
     )).all())
     if not items:
         raise CartError("Корзина пуста")
+    if cart_version(items) != confirmed_version:
+        raise CheckoutReview(['Корзина изменилась. Проверьте актуальный состав, цены и сроки.'])
     messages = await recheck_items(items, pricing)
     if messages:
         # Новые условия сохраняются, но заказ требует отдельного подтверждения.
         await session.commit()
         raise CheckoutReview(messages)
+    send_to_supplier = get_settings().supplier_orders_enabled
     order = Order(
         customer_id=customer.id,
         number=f"TMP-{uuid4().hex[:24]}",
         status="new",
+        supplier_status="queued" if send_to_supplier else "disabled",
+        supplier_message=None if send_to_supplier else DISABLED_MESSAGE,
         total=cart_total(items),
         delivery_method=form.delivery_method,
         address=form.address.strip() or None,
@@ -302,6 +363,7 @@ async def checkout(
                 price=i.price,
                 qty=i.qty,
                 delivery_time=i.delivery_time,
+                delivery_time_max=i.delivery_time_max,
             )
         )
         await session.delete(i)

@@ -19,6 +19,7 @@ import httpx
 from app.services.pricing.base import (
     BrandMatch,
     Offer,
+    OrderNotSubmitted,
     PriceProviderError,
     SupplierOrderItem,
     SupplierOrderResult,
@@ -96,6 +97,8 @@ class AutoEuroProvider:
         if not api_key:
             raise PriceProviderError("AUTOEURO_API_KEY не задан")
         self._base_url = base_url.rstrip("/")
+        self._configured_delivery = delivery_key
+        self._configured_payer = payer_key
         self._delivery_key = delivery_key
         self._delivery_name: str | None = None
         self._delivery_resolved = False
@@ -132,7 +135,7 @@ class AutoEuroProvider:
             else:
                 response = await self._client.get(url, params=params or {})
         except httpx.HTTPError as exc:
-            raise PriceProviderError(f"autoeuro недоступен: {exc}") from exc
+            raise PriceProviderError(f"autoeuro недоступен: {type(exc).__name__}") from exc
 
         try:
             payload = response.json()
@@ -168,20 +171,20 @@ class AutoEuroProvider:
     def payer_name(self) -> str | None:
         return self._payer_name
 
-    async def _resolve_payer_key(self) -> str:
+    async def _resolve_payer_key(self, *, refresh=False) -> str:
         """Плательщик для заказов: из настроек или первый в /get_payers. Один раз на провайдер."""
-        if self._payer_resolved:
+        if self._payer_resolved and not refresh:
             return self._payer_key
         async with self._delivery_lock:
-            if self._payer_resolved:
+            if self._payer_resolved and not refresh:
                 return self._payer_key
             payers = await self.get_payers()
             if not payers:
                 raise PriceProviderError("autoeuro: у клиента нет плательщиков (/get_payers пуст)")
-            chosen = next((p for p in payers if str(p.get("payer_key")) == self._payer_key), None)
+            chosen = next((p for p in payers if str(p.get("payer_key")) == self._configured_payer), None)
             if chosen is None:
-                if self._payer_key:
-                    log.warning("autoeuro: AUTOEURO_PAYER_KEY не найден среди плательщиков, берём первого")
+                if self._configured_payer:
+                    raise PriceProviderError("Настроенный плательщик отсутствует. Проверьте настройки поставщика.")
                 chosen = payers[0]
             self._payer_key = str(chosen["payer_key"])
             self._payer_name = chosen.get("payer_name")
@@ -195,8 +198,11 @@ class AutoEuroProvider:
         """POST /create_order/ с JSON-телом. Ответ: DATA=[{order_id, result, result_description}]."""
         if not items:
             raise PriceProviderError("autoeuro: нет позиций для заказа")
-        delivery_key = await self._resolve_delivery_key()
-        payer_key = await self._resolve_payer_key()
+        try:
+            delivery_key = await self._resolve_delivery_key(refresh=True)
+            payer_key = await self._resolve_payer_key(refresh=True)
+        except PriceProviderError as exc:
+            raise OrderNotSubmitted(str(exc)) from exc
         body: dict[str, Any] = {
             "delivery_key": delivery_key,
             "payer_key": payer_key,
@@ -217,7 +223,13 @@ class AutoEuroProvider:
         if not isinstance(row, dict):
             raise PriceProviderError("autoeuro: неожиданный ответ create_order")
         order_id = row.get("order_id")
-        accepted = _to_bool(row.get("result")) and order_id not in (None, "", "null", 0, "0")
+        result = row.get("result")
+        if result in (True, 1, "1") and order_id not in (None, "", "null", 0, "0"):
+            accepted = True
+        elif result in (False, 0, "0") and order_id in (None, "", "null", 0, "0"):
+            accepted = False
+        else:
+            raise PriceProviderError("Поставщик не подтвердил результат закупки")
         return SupplierOrderResult(
             accepted=accepted,
             order_id=str(order_id) if accepted else None,
@@ -232,26 +244,23 @@ class AutoEuroProvider:
         self._tz = timezone(timedelta(hours=MOSCOW_UTC_OFFSET_HOURS + shift))
         self._delivery_resolved = True
 
-    async def _resolve_delivery_key(self) -> str:
+    async def _resolve_delivery_key(self, *, refresh=False) -> str:
         """Выбрать вариант получения и его часовой пояс. Один раз на время жизни провайдера."""
-        if self._delivery_resolved:
+        if self._delivery_resolved and not refresh:
             return self._delivery_key
         async with self._delivery_lock:
-            if self._delivery_resolved:
+            if self._delivery_resolved and not refresh:
                 return self._delivery_key
             deliveries = await self.get_deliveries()
             if not deliveries:
                 raise PriceProviderError("autoeuro: у клиента нет вариантов получения товара")
             chosen = next(
-                (d for d in deliveries if str(d.get("delivery_key")) == self._delivery_key),
+                (d for d in deliveries if str(d.get("delivery_key")) == self._configured_delivery),
                 None,
             )
             if chosen is None:
-                if self._delivery_key:
-                    log.warning(
-                        "autoeuro: AUTOEURO_DELIVERY_KEY=%s не найден среди вариантов, берём первый",
-                        self._delivery_key,
-                    )
+                if self._configured_delivery:
+                    raise PriceProviderError("Настроенная точка получения отсутствует. Проверьте настройки поставщика.")
                 chosen = deliveries[0]
             self._apply_delivery(chosen)
             log.info("autoeuro: вариант получения «%s», часовой пояс %s", self._delivery_name, self._tz)

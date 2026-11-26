@@ -115,6 +115,7 @@ document.querySelectorAll('.carousel').forEach(function (carousel) {
         headers: { Accept: 'application/json' } };
       if (payload) {
         options.method = 'POST';
+        options.headers['X-CSRF-Token'] = document.querySelector('meta[name="csrf-token"]').content;
         options.headers['Content-Type'] = 'application/json';
         options.body = JSON.stringify(payload);
       }

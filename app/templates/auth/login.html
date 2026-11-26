@@ -7,6 +7,7 @@
       <h1 class="page-title">Вход в личный кабинет</h1>
       {% if error %}<div class="alert-box" style="margin-bottom:14px;">{{ error }}</div>{% endif %}
       <form method="post" action="/login" class="form">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
         <input type="hidden" name="next" value="{{ next }}">
         <label class="field">
           <span class="field-label">E-mail</span>
