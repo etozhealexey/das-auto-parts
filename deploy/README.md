@@ -61,7 +61,7 @@ uv run --no-sync python -m scripts.set_manager manager@example.com --revoke
 
 ## Обновление до CRM
 
-26.11.2026 магазин и CRM обновлены на VPS до релиза `2594fd4`. Обе службы работают; PostgreSQL использует ревизию `e3c627auth03`.
+26.11.2026 магазин и CRM обновлены на VPS до релиза `2594fd4`. 29.11.2026 в CRM установлено исправление `5a2d03e` для ручных заказов с выпущенными документами. PostgreSQL использует ревизию `e3c627auth03`.
 Функции и правила учёта описаны в [CRM.md](../CRM.md); порядок установки и отката —
 в разделе CRM [runbook](DASAUTOPARTS-RUNBOOK.md).
 
