@@ -10,7 +10,7 @@ from sqlalchemy.orm import selectinload
 from app.models import Customer, Order, OrderItem, ReturnRequest
 from crm.common import STATUS, audit, check_version, integer, money, rounded, text, timestamp
 from crm.inventory import document, move_stock
-from crm.models import OrderLineMeta, OrderMeta, PrintDocument, Product
+from crm.models import OrderLineMeta, OrderMeta, Product
 
 
 def code_key(value):
@@ -67,10 +67,6 @@ async def editable(session, order, meta):
         select(ReturnRequest.id).where(ReturnRequest.order_id == order.id).limit(1)
     ):
         raise HTTPException(409, "По заказу есть возврат: состав зафиксирован")
-    if await session.scalar(
-        select(PrintDocument.id).where(PrintDocument.order_id == order.id).limit(1)
-    ):
-        raise HTTPException(409, "По заказу выпущен документ: состав зафиксирован")
 
 
 async def product_for(session, data):

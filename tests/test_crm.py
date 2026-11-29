@@ -397,7 +397,6 @@ def test_print_snapshot_qr_and_settings(crm, db_sessionmaker):
     assert "200.02" in r.text and "ООО Тест" in r.text
     assert crm.get("/crm/documents/1/qr.svg").status_code == 200
     assert "svg" in crm.get("/crm/documents/1/qr.svg").text
-    assert line(crm, oid).status_code == 409
 
     async def state(s):
         d = await s.get(PrintDocument, 1)
@@ -409,6 +408,57 @@ def test_print_snapshot_qr_and_settings(crm, db_sessionmaker):
     assert payload.startswith("ST00012|") and "|Sum=20002" in payload
     assert snapshot["total"] == "200.02"
     assert "Подписант" not in snapshot["seller"]["signer"]
+
+
+@pytest.mark.parametrize("kind", ["order", "invoice", "invoice_qr", "upd"])
+def test_edit_order_after_print_preserves_issued_document(crm, kind):
+    oid = make_order(crm)
+    assert line(crm, oid).status_code == 200
+    assert save(crm, oid).status_code == 200
+    assert settings(crm).status_code == 200
+    if kind == "upd":
+        buyer = {
+            "version": "0",
+            "name": "Клиент",
+            "address": "Адрес покупателя",
+            "kind": "customer",
+        }
+        assert post(crm, "/crm/customers/1", buyer).status_code == 200
+
+    order_path = f"/crm/orders/{oid}"
+    issue_path = order_path + "/documents"
+    first_form = {**form(crm), "kind": kind, "version": version(crm, oid)}
+    first = crm.post(issue_path, data=first_form)
+    assert first.status_code == 200
+    assert "TEST-1" in first.text and "Итого к оплате: 200.02" in first.text
+    if kind == "invoice_qr":
+        old_qr = crm.get(first.url.path + "/qr.svg")
+        assert old_qr.status_code == 200
+
+    added = line(crm, oid, code="TEST-2", name="Колодки")
+    assert added.status_code == 200, added.text
+    edit = {"version": version(crm, oid), "qty": "3", "price": "50", "cost": "20"}
+    assert post(crm, order_path + "/lines/2", edit).status_code == 200
+    assert (
+        post(
+            crm, order_path + "/lines/1", {"action": "delete", "version": version(crm, oid)}
+        ).status_code
+        == 200
+    )
+    assert save(crm, oid, discount="10").status_code == 200
+
+    second = post(crm, issue_path, {"kind": kind, "version": version(crm, oid)})
+    assert second.status_code == 200 and second.url != first.url
+    assert "TEST-2" in second.text and "TEST-1" not in second.text
+    assert "Итого к оплате: 135.00" in second.text
+    assert crm.get(first.url.path).content == first.content
+    assert crm.post(issue_path, data=first_form).url == first.url
+    history = re.findall(r'<a href="(/crm/documents/[0-9]+)">', crm.get(order_path).text)
+    assert history == [second.url.path, first.url.path]
+    if kind == "invoice_qr":
+        assert crm.get(first.url.path + "/qr.svg").content == old_qr.content
+        new_qr = crm.get(second.url.path + "/qr.svg")
+        assert new_qr.status_code == 200 and new_qr.content != old_qr.content
 
 
 def test_report_sold_orders_cash_and_stock_are_distinct(crm):
