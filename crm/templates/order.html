@@ -68,6 +68,7 @@
   {% endif %}
   <section class="panel">
     <h2>Товары</h2>
+    {% if line_lock_reason %}<p class="muted">{{ line_lock_reason }}</p>{% endif %}
     <div class="table-wrap">
       <table>
         <thead>
@@ -87,14 +88,27 @@
                 <b>
                   {{ i.brand }}
                   {{ i.code }}</b>
-                <br>{{ i.name or '' }}</td>
+                <br>{{ i.name or '' }}
+                {% if not line_lock_reason %}
+                  {% if order.status == 'draft' or order.items|length > 1 %}
+                    <form method="post" action="/crm/orders/{{ order.id }}/lines/{{ i.id }}">
+                      {{ hidden() }}
+                      <input type="hidden" name="version" value="{{ meta.version }}">
+                      <input type="hidden" name="action" value="delete">
+                      <button type="submit" class="danger light" data-confirm="Удалить позицию {{ i.brand }} {{ i.code }} из заказа?">Удалить</button>
+                    </form>
+                  {% else %}
+                    <small>Для удаления этой позиции сначала добавьте другой товар.</small>
+                  {% endif %}
+                {% endif %}
+              </td>
               <td>{{ i.supplier or '—' }}</td>
               <td>{{ i.supplier_price|money }}</td>
               <td>{{ i.price|money }}</td>
               <td>{{ i.qty }}</td>
               <td>{{ i.total|money }}</td>
             </tr>
-            {% if meta and meta.manual and order.status not in ['done','shipped','cancelled'] %}
+            {% if not line_lock_reason %}
               <tr>
                 <td colspan="6">
                   <details>
@@ -109,7 +123,6 @@
                       <label>Закупка<input name="cost" type="number" min="0" step="0.01" value="{{ i.supplier_price }}" required>
                       </label>
                       <button name="action" value="save">Сохранить</button>
-                      <button class="danger light" name="action" value="delete" data-confirm="Удалить позицию из заказа?">Удалить</button>
                     </form>
                   </details></td>
               </tr>
@@ -125,7 +138,7 @@
     <p class="right">
       <strong>Итого: {{ order.total|money }}</strong></p>
   </section>
-  {% if meta and meta.manual and order.status not in ['done','shipped','cancelled'] %}
+  {% if not line_lock_reason %}
     <section class="panel">
       <h2>Быстрый товар</h2>
       <form method="post" action="/crm/orders/{{ order.id }}/lines" class="grid-form">

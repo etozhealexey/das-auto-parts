@@ -439,12 +439,14 @@ def test_edit_order_after_print_preserves_issued_document(crm, kind):
     assert added.status_code == 200, added.text
     edit = {"version": version(crm, oid), "qty": "3", "price": "50", "cost": "20"}
     assert post(crm, order_path + "/lines/2", edit).status_code == 200
-    assert (
-        post(
-            crm, order_path + "/lines/1", {"action": "delete", "version": version(crm, oid)}
-        ).status_code
-        == 200
-    )
+    card = crm.get(order_path, params={"dialog": "1"}).text
+    row = next(row for row in re.findall(r"<tr>(.*?)</tr>", card, re.DOTALL) if "TEST-1" in row)
+    delete = re.search(r'<form method="post" action="([^"]+)"[^>]*>(.*?)</form>', row, re.DOTALL)
+    assert delete is not None and ">Удалить</button>" in delete[2]
+    fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]+)">', delete[2]))
+    updated = crm.post(delete[1], data=fields)
+    assert updated.status_code == 200 and updated.url.path == order_path
+    assert "TEST-1" not in updated.text and "TEST-2" in updated.text
     assert save(crm, oid, discount="10").status_code == 200
 
     second = post(crm, issue_path, {"kind": kind, "version": version(crm, oid)})
@@ -459,6 +461,20 @@ def test_edit_order_after_print_preserves_issued_document(crm, kind):
         assert crm.get(first.url.path + "/qr.svg").content == old_qr.content
         new_qr = crm.get(second.url.path + "/qr.svg")
         assert new_qr.status_code == 200 and new_qr.content != old_qr.content
+
+
+def test_order_with_return_locks_line_deletion(crm):
+    oid = make_order(crm)
+    assert line(crm, oid).status_code == 200
+    assert line(crm, oid, code="TEST-2", name="Колодки").status_code == 200
+    assert save(crm, oid).status_code == 200
+    assert (
+        post(crm, f"/orders/{oid}/return", {"reason": "Возврат", "qty_1": "1"}).status_code == 200
+    )
+    order_path = f"/crm/orders/{oid}"
+    assert ">Удалить</button>" not in crm.get(order_path).text
+    delete = post(crm, order_path + "/lines/2", {"action": "delete", "version": version(crm, oid)})
+    assert delete.status_code == 409 and "TEST-2" in crm.get(order_path).text
 
 
 def test_report_sold_orders_cash_and_stock_are_distinct(crm):

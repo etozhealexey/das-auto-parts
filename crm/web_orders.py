@@ -211,6 +211,7 @@ async def detail(
         order=order,
         meta=meta,
         line_meta=line_meta,
+        line_lock_reason=await orders.line_lock_reason(session, order, meta),
         warehouses=warehouses,
         accounts=accounts,
         documents=documents,

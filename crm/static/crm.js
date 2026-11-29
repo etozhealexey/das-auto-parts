@@ -46,7 +46,7 @@
     form.dataset.busy="1";
     const buttons=[...form.querySelectorAll("button")]; buttons.forEach(b=>b.disabled=true);
     try {
-      const response=await fetch(form.action,{method:"POST",body:data,credentials:"same-origin",headers:{Accept:"application/json"}});
+      const response=await fetch(form.getAttribute("action") || location.href,{method:"POST",body:data,credentials:"same-origin",headers:{Accept:"application/json"}});
       if(!response.ok){
         let message="Не удалось сохранить. Проверьте введённые данные.";
         try {const body=await response.json();if(typeof body.detail==="string")message=body.detail;}catch{}

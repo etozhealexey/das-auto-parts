@@ -58,15 +58,22 @@ def require_items(status, count):
         raise HTTPException(409, "Действующий заказ должен содержать хотя бы один товар")
 
 
-async def editable(session, order, meta):
+async def line_lock_reason(session, order, meta) -> str | None:
     if not meta or not meta.manual:
-        raise HTTPException(409, "Состав заказа с сайта зафиксирован при оформлении")
+        return "Состав заказа с сайта зафиксирован при оформлении"
     if order.status in ("done", "shipped", "cancelled"):
-        raise HTTPException(409, "Состав завершённого заказа менять нельзя")
+        return "Состав завершённого заказа менять нельзя"
     if await session.scalar(
         select(ReturnRequest.id).where(ReturnRequest.order_id == order.id).limit(1)
     ):
-        raise HTTPException(409, "По заказу есть возврат: состав зафиксирован")
+        return "По заказу есть возврат: состав зафиксирован"
+    return None
+
+
+async def editable(session, order, meta):
+    reason = await line_lock_reason(session, order, meta)
+    if reason:
+        raise HTTPException(409, reason)
 
 
 async def product_for(session, data):
