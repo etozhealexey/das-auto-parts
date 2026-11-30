@@ -2,15 +2,19 @@
 
 import asyncio
 import logging
+from collections.abc import Sequence
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import httpx
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.orm import load_only
 
 from app.config import Settings, get_settings
 from app.db import SessionLocal
+from app.models import OrderItem
 from app.models import TelegramOrderNotification as Notification
 from app.services.telegram_group import private_group_id
 
@@ -18,6 +22,7 @@ log = logging.getLogger(__name__)
 POLL_SECONDS = 3.1
 SEND_TIMEOUT = 12
 LEASE_SECONDS = 90
+MESSAGE_LIMIT = 4096
 
 # У реального HTTP/1.1 транспорта даже DEBUG-запись ответа может содержать токен
 # в Location. Фильтр действует лишь в задаче запроса бота, другие клиенты пишут свои логи.
@@ -32,7 +37,7 @@ for _name in ("httpcore.connection", "httpcore.http11"):
     logging.getLogger(_name).addFilter(_allow_transport_log)
 
 
-async def _claim(factory: async_sessionmaker) -> Notification | None:
+async def _claim(factory: async_sessionmaker) -> tuple[Notification, Sequence[OrderItem]] | None:
     now = datetime.now(UTC)
     due = Notification.next_attempt_at <= now
     candidate = (
@@ -55,16 +60,77 @@ async def _claim(factory: async_sessionmaker) -> Notification | None:
             .returning(Notification)
             .execution_options(synchronize_session=False)
         )
-        return result.scalar_one_or_none()
+        event = result.scalar_one_or_none()
+        if event is None:
+            return None
+        # Для заказов с сайта состав фиксируется при оформлении, в том числе у старых событий.
+        items = await session.scalars(
+            select(OrderItem)
+            .where(OrderItem.order_id == event.order_id)
+            .options(
+                load_only(
+                    OrderItem.brand, OrderItem.code, OrderItem.name, OrderItem.qty, OrderItem.price
+                )
+            )
+            .order_by(OrderItem.id)
+        )
+        return event, items.all()
 
 
-def _message(event: Notification, origin: str) -> str:
-    return (
-        f"Новый заказ {event.number}\n"
-        f"Сумма: {event.total:.2f} ₽\n"
-        f"Количество: {event.quantity} шт.\n"
-        f"{origin.rstrip('/')}/crm/orders/{event.order_id}"
+def _rub(amount: Decimal | float) -> str:
+    return f"{amount:,.2f} ₽".replace(",", " ").replace(".", ",")
+
+
+def format_order_notification(
+    event: Notification, items: Sequence[OrderItem], origin: str
+) -> tuple[str, str, str]:
+    """Заголовок, строки заказа и ссылка в порядке отображения."""
+    header = f"Новый заказ {event.number}\nСумма: {_rub(event.total)}"
+    lines = []
+    for index, item in enumerate(items, 1):
+        part = " ".join(f"{item.brand} {item.code}".split())
+        name = " ".join((item.name or "").split()) or "Без названия"
+        lines.append(
+            f"{index}. {part} — {name}\n   {item.qty} шт. × {_rub(item.price)} = {_rub(item.total)}"
+        )
+    return header, "\n".join(lines), f"{origin.rstrip('/')}/crm/orders/{event.order_id}"
+
+
+def _utf16_length(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _order_request(
+    settings: Settings, event: Notification, items: Sequence[OrderItem]
+) -> tuple[str, dict]:
+    if not items:
+        raise DeliveryError("в заказе нет позиций для уведомления")
+    header, listing, crm_link = format_order_notification(
+        event, items, settings.telegram_public_origin
     )
+    text = f"{header}\n\n{listing}\n\n{crm_link}"
+    target = {"chat_id": settings.telegram_chat_id}
+    if len(text) <= MESSAGE_LIMIT:
+        # Артикулы, URL и @упоминания из каталога остаются буквальным текстом.
+        entity = {
+            "type": "pre",
+            "offset": _utf16_length(header) + 2,
+            "length": _utf16_length(listing),
+        }
+        return "sendMessage", {
+            "json": {
+                **target,
+                "text": text,
+                "entities": [entity],
+                "link_preview_options": {"is_disabled": True},
+            }
+        }
+    return "sendDocument", {
+        "data": {**target, "caption": f"{header}\n\n{crm_link}"},
+        "files": {
+            "document": (f"{event.number}.txt", text.encode("utf-8"), "text/plain; charset=utf-8")
+        },
+    }
 
 
 class DeliveryError(Exception):
@@ -73,9 +139,9 @@ class DeliveryError(Exception):
         self.retry_after = retry_after
 
 
-async def _api(transport: httpx.AsyncBaseTransport, token: str, method: str, payload: dict):
+async def _api(transport: httpx.AsyncBaseTransport, token: str, method: str, **request_body):
     # Прямой транспорт не логирует URL через AsyncClient и не переходит по redirect.
-    request = httpx.Request("POST", f"https://api.telegram.org/bot{token}/{method}", json=payload)
+    request = httpx.Request("POST", f"https://api.telegram.org/bot{token}/{method}", **request_body)
     response = await transport.handle_async_request(request)
     try:
         await response.aread()
@@ -95,25 +161,23 @@ async def _api(transport: httpx.AsyncBaseTransport, token: str, method: str, pay
     raise DeliveryError(f"Telegram HTTP {response.status_code}", retry_after)
 
 
-async def _send(transport: httpx.AsyncBaseTransport, settings: Settings, event: Notification):
+async def _send(
+    transport: httpx.AsyncBaseTransport,
+    settings: Settings,
+    event: Notification,
+    items: Sequence[OrderItem],
+):
     token = settings.telegram_bot_token.get_secret_value()
-    target = {"chat_id": settings.telegram_chat_id}
     context_token = _telegram_request.set(True)
     try:
         async with asyncio.timeout(SEND_TIMEOUT):
-            chat = await _api(transport, token, "getChat", target)
+            chat = await _api(
+                transport, token, "getChat", json={"chat_id": settings.telegram_chat_id}
+            )
             if private_group_id(chat) != int(settings.telegram_chat_id):
                 raise DeliveryError("адресат не подтверждён как закрытая группа")
-            message = await _api(
-                transport,
-                token,
-                "sendMessage",
-                {
-                    **target,
-                    "text": _message(event, settings.telegram_public_origin),
-                    "link_preview_options": {"is_disabled": True},
-                },
-            )
+            method, body = _order_request(settings, event, items)
+            message = await _api(transport, token, method, **body)
             if not isinstance(message, dict) or type(message.get("message_id")) is not int:
                 raise DeliveryError("Telegram не подтвердил отправку")
     except (httpx.HTTPError, OSError, ValueError):
@@ -126,13 +190,14 @@ async def deliver_next(
     factory: async_sessionmaker, transport: httpx.AsyncBaseTransport, settings: Settings
 ) -> float:
     """Доставить одну запись. Вернуть паузу до следующего обращения к Telegram."""
-    event = await _claim(factory)
-    if event is None:
+    claim = await _claim(factory)
+    if claim is None:
         return POLL_SECONDS
+    event, items = claim
 
     pause = POLL_SECONDS
     try:
-        await _send(transport, settings, event)
+        await _send(transport, settings, event, items)
     except DeliveryError as exc:
         delay = max(min(15 * 2 ** min(event.attempts - 1, 8), 3600), exc.retry_after)
         next_attempt = datetime.now(UTC) + timedelta(seconds=delay)

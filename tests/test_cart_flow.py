@@ -54,10 +54,11 @@ def db_sessionmaker():
             )
             await session.commit()
 
-    import asyncio
-
-    asyncio.run(prepare())
-    return factory
+    try:
+        asyncio.run(prepare())
+        yield factory
+    finally:
+        asyncio.run(engine.dispose())
 
 
 @pytest.fixture

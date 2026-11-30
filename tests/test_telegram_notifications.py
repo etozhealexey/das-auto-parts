@@ -4,6 +4,8 @@ import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from email import policy
+from email.parser import BytesParser
 
 import httpx
 import pytest
@@ -12,7 +14,7 @@ from sqlalchemy import event, func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.config import Settings, get_settings
-from app.models import Order, TelegramOrderNotification
+from app.models import Order, OrderItem, PriceOffer, TelegramOrderNotification
 from app.services import telegram_notifications as telegram
 from tests import test_acquiring_flow as bank
 from tests import test_cart_flow as shop
@@ -125,14 +127,46 @@ def settings():
     return Settings(_env_file=None, **CONFIG)
 
 
-async def seed_event(factory):
+async def seed_event(factory, items=None):
+    if items is None:
+        items = [
+            OrderItem(
+                provider="private-provider",
+                supplier_price=20,
+                brand="MANN-FILTER",
+                code="HU-7",
+                name="Фильтр\nмасляный 🔧",
+                price=Decimal("35.55"),
+                qty=2,
+            ),
+            OrderItem(
+                provider="private-provider",
+                supplier_price=10,
+                brand="ACME",
+                code="A-2",
+                name=None,
+                price=Decimal("43.90"),
+                qty=1,
+            ),
+        ]
+    total = sum(item.total for item in items)
+    quantity = sum(item.qty for item in items)
     async with factory.begin() as session:
         session.add(
-            Order(id=7, number="DAP-10007", customer_id=1, total=115, address="Приватный адрес")
+            Order(
+                id=7,
+                number="DAP-10007",
+                customer_id=1,
+                total=total,
+                address="Приватный адрес",
+                items=items,
+            )
         )
         await session.flush()
         session.add(
-            TelegramOrderNotification(order_id=7, number="DAP-10007", total=115, quantity=2)
+            TelegramOrderNotification(
+                order_id=7, number="DAP-10007", total=total, quantity=quantity
+            )
         )
 
 
@@ -152,6 +186,37 @@ async def due_now(factory):
 
 def group_response():
     return httpx.Response(200, json={"ok": True, "result": {"type": "supergroup", "id": -100123}})
+
+
+def test_checkout_notification_uses_only_its_saved_items(
+    client, db_sessionmaker, settings, monkeypatch
+):
+    monkeypatch.setattr(get_settings(), "telegram_order_notifications_enabled", True)
+    shop.prepare_checkout(client, qty=2)
+    response = shop_post(client, "/checkout", data=shop.CHECKOUT_FORM, follow_redirects=False)
+    assert response.headers["location"] == "/orders/1?created=1"
+    texts = []
+
+    def fake_send(request):
+        if request.url.path.endswith("/getChat"):
+            return group_response()
+        texts.append(json.loads(request.content)["text"])
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 8}})
+
+    async def deliver():
+        await seed_event(db_sessionmaker)  # Другой заказ в той же БД.
+        async with db_sessionmaker.begin() as session:
+            await session.execute(update(PriceOffer).values(name="Новое название", price=1))
+        await telegram.deliver_next(db_sessionmaker, httpx.MockTransport(fake_send), settings)
+
+    asyncio.run(deliver())
+    assert texts == [
+        (
+            "Новый заказ DAP-10001\nСумма: 4 685,98 ₽\n\n"
+            "1. TOYOTA 0446533471 — Колодки\n   2 шт. × 2 342,99 ₽ = 4 685,98 ₽\n\n"
+            "https://shop.example.com/crm/orders/1"
+        )
+    ]
 
 
 async def test_claim_excludes_concurrent_and_completed_sends(db_sessionmaker, settings):
@@ -182,13 +247,118 @@ async def test_claim_excludes_concurrent_and_completed_sends(db_sessionmaker, se
         request.method == "POST"
         and str(request.url) == "https://api.telegram.org/bot123:test-fixture/sendMessage"
     )
+    header = "Новый заказ DAP-10007\nСумма: 115,00 ₽"
+    crm_link = "https://shop.example.com/crm/orders/7"
+    listing = (
+        "1. MANN-FILTER HU-7 — Фильтр масляный 🔧\n   2 шт. × 35,55 ₽ = 71,10 ₽\n"
+        "2. ACME A-2 — Без названия\n   1 шт. × 43,90 ₽ = 43,90 ₽"
+    )
     assert json.loads(request.content) == {
         "chat_id": "-100123",
-        "text": "Новый заказ DAP-10007\nСумма: 115.00 ₽\nКоличество: 2 шт.\nhttps://shop.example.com/crm/orders/7",
+        "text": f"{header}\n\n{listing}\n\n{crm_link}",
+        "entities": [
+            {
+                "type": "pre",
+                "offset": len(header) + 2,
+                "length": len(listing.encode("utf-16-le")) // 2,
+            }
+        ],
         "link_preview_options": {"is_disabled": True},
     }
     row = await read_event(db_sessionmaker)
     assert row.sent_at and row.next_attempt_at is None and row.attempts == 1
+
+
+@pytest.mark.parametrize(
+    ("length", "expected_method"), [(4096, "sendMessage"), (4097, "sendDocument")]
+)
+def test_message_limit_counts_characters_and_entities_count_utf16(
+    settings, length, expected_method
+):
+    event = TelegramOrderNotification(order_id=7, number="DAP-10007", total=20, quantity=20)
+    items = [
+        OrderItem(brand="ACME", code=str(n), name="🔧", qty=1, price=Decimal("1.00"))
+        for n in range(20)
+    ]
+    header, listing, link = telegram.format_order_notification(
+        event, items, settings.telegram_public_origin
+    )
+    base_length = len(f"{header}\n\n{listing}\n\n{link}")
+    padding, remainder = divmod(length - base_length, len(items))
+    for index, item in enumerate(items):
+        item.name += "🔧" * (padding + (index < remainder))
+
+    method, body = telegram._order_request(settings, event, items)
+    assert method == expected_method
+    if method == "sendMessage":
+        message = body["json"]
+        assert len(message["text"]) == length
+        encoded = message["text"].encode("utf-16-le")
+        (entity,) = message["entities"]
+        start, stop = entity["offset"], entity["offset"] + entity["length"]
+        assert encoded[: start * 2].decode("utf-16-le") == header + "\n\n"
+        assert encoded[stop * 2 :].decode("utf-16-le") == "\n\n" + link
+    else:
+        assert len(body["files"]["document"][1].decode()) == length
+
+
+async def test_long_order_retries_one_complete_utf8_document(db_sessionmaker, settings):
+    items = [
+        OrderItem(
+            provider="private-provider",
+            supplier_price=2,
+            brand="ACME",
+            code=f"A-{n:02d}",
+            name="Фильтр " + "🔧" * 180,
+            price=Decimal("9.99"),
+            qty=3,
+        )
+        for n in range(20)
+    ]
+    await seed_event(db_sessionmaker, items)
+    documents = []
+
+    def fake_send(request):
+        if request.url.path.endswith("/getChat"):
+            return group_response()
+        assert request.url.path.endswith("/sendDocument")
+        mime = BytesParser(policy=policy.default).parsebytes(
+            f"Content-Type: {request.headers['Content-Type']}\r\n\r\n".encode() + request.content
+        )
+        parts = {
+            part.get_param("name", header="Content-Disposition"): part for part in mime.iter_parts()
+        }
+        assert parts["chat_id"].get_content() == "-100123"
+        assert parts["document"].get_filename() == "DAP-10007.txt"
+        assert parts["document"].get_content_type() == "text/plain"
+        documents.append(
+            (
+                parts["caption"].get_payload(decode=True).decode(),
+                parts["document"].get_payload(decode=True).decode(),
+            )
+        )
+        if len(documents) == 1:
+            return httpx.Response(429, json={"ok": False, "parameters": {"retry_after": 35}})
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 15}})
+
+    transport = httpx.MockTransport(fake_send)
+    assert await telegram.deliver_next(db_sessionmaker, transport, settings) == 35
+    assert (await read_event(db_sessionmaker)).sent_at is None
+    await due_now(db_sessionmaker)
+    await telegram.deliver_next(db_sessionmaker, transport, settings)
+    assert len(documents) == 2 and documents[0] == documents[1]
+    caption, document = documents[1]
+    header = "Новый заказ DAP-10007\nСумма: 599,40 ₽"
+    crm_link = "https://shop.example.com/crm/orders/7"
+    assert caption == header + "\n\n" + crm_link
+    expected_lines = [
+        f"{n + 1}. ACME A-{n:02d} — Фильтр {'🔧' * 180}\n   3 шт. × 9,99 ₽ = 29,97 ₽"
+        for n in range(20)
+    ]
+    assert document == "\n\n".join((header, "\n".join(expected_lines), crm_link))
+    assert len(document) > 4096
+    row = await read_event(db_sessionmaker)
+    assert row.sent_at and row.attempts == 2 and row.next_attempt_at is None
 
 
 @pytest.mark.parametrize("failure", ["timeout", "malformed", "rate-limit", "rejected", "redirect"])
@@ -237,7 +407,7 @@ async def test_delivery_failure_retries_and_keeps_secrets_out_of_logs(
 async def test_crashed_worker_releases_claim_after_lease(db_sessionmaker, settings):
     await seed_event(db_sessionmaker)
     abandoned = await telegram._claim(db_sessionmaker)
-    assert abandoned.attempts == 1 and await telegram._claim(db_sessionmaker) is None
+    assert abandoned[0].attempts == 1 and await telegram._claim(db_sessionmaker) is None
     await due_now(db_sessionmaker)
     await telegram.deliver_next(
         db_sessionmaker,
