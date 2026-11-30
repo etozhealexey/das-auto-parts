@@ -8,6 +8,10 @@ import os
 
 os.environ["DATABASE_URL"] = "postgresql+asyncpg://test:test@localhost:5432/test"
 os.environ["PRICE_PROVIDER"] = "demo"
+os.environ["TELEGRAM_ORDER_NOTIFICATIONS_ENABLED"] = "false"
+os.environ["TELEGRAM_BOT_TOKEN"] = ""
+os.environ["TELEGRAM_CHAT_ID"] = ""
+os.environ["TELEGRAM_PUBLIC_ORIGIN"] = ""
 os.environ["TBANK_DEMO_ENABLED"] = "false"
 os.environ["TBANK_TERMINAL_KEY"] = ""
 os.environ["TBANK_PASSWORD"] = ""

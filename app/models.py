@@ -190,6 +190,33 @@ class Order(Base):
     )
 
 
+class TelegramOrderNotification(Base):
+    """Снимок нового заказа для менеджеров и состояние доставки сообщения."""
+
+    __tablename__ = "telegram_order_notifications"
+    __table_args__ = (
+        Index(
+            "ix_telegram_order_notifications_due",
+            "next_attempt_at",
+            "order_id",
+            postgresql_where=column("next_attempt_at").is_not(None),
+            sqlite_where=column("next_attempt_at").is_not(None),
+        ),
+    )
+
+    order_id: Mapped[int] = mapped_column(
+        ForeignKey("orders.id", ondelete="CASCADE"), primary_key=True
+    )
+    number: Mapped[str] = mapped_column(String(30))
+    total: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    quantity: Mapped[int] = mapped_column(Integer)
+    attempts: Mapped[int] = mapped_column(Integer, server_default="0")
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class PaymentAttempt(Base):
     """Попытка DEMO-оплаты одного заказа. Статус присваивает банк."""
 

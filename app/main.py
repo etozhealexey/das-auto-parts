@@ -20,17 +20,19 @@ async def lifespan(app: FastAPI):
 
     from app.services.pricelist.importer import refresh_loop
     from app.services.supplier_orders import retry_loop
+    from app.services.telegram_notifications import notification_loop
 
     stop = asyncio.Event()
-    retry_task = asyncio.create_task(retry_loop(stop))
-    price_list_task = asyncio.create_task(refresh_loop(stop))
+    tasks = [
+        asyncio.create_task(loop(stop)) for loop in (retry_loop, refresh_loop, notification_loop)
+    ]
     try:
         yield
     finally:
         stop.set()
-        retry_task.cancel()
-        price_list_task.cancel()
-        await asyncio.gather(retry_task, price_list_task, return_exceptions=True)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         from app.services.pricing.service import _service
 
         if _service is not None and hasattr(_service.provider, "aclose"):

@@ -8,7 +8,7 @@ from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-def _tbank_callback_url(value: str, *, origin: bool) -> bool:
+def _integration_url(value: str, *, origin: bool, allow_loopback: bool = False) -> bool:
     if not value or any(c.isspace() or ord(c) < 32 or c in "\\?#" for c in value):
         return False
     try:
@@ -30,7 +30,8 @@ def _tbank_callback_url(value: str, *, origin: bool) -> bool:
         loopback, public = address.is_loopback, address.is_global
     if origin:
         return url.path in ("", "/") and (
-            (loopback and url.scheme in ("http", "https")) or (public and url.scheme == "https")
+            (allow_loopback and loopback and url.scheme in ("http", "https"))
+            or (public and url.scheme == "https")
         )
     return public and url.scheme == "https" and port in (None, 443) and bool(url.path.strip("/"))
 
@@ -61,6 +62,11 @@ class Settings(BaseSettings):
     supplier_orders_max_attempts: int = 12
     price_markup_percent: float = 15.0  # наценка к цене поставщика, %
     delivery_extra_days: int = 1  # сдвиг сроков поставки относительно поставщика, дней
+
+    telegram_order_notifications_enabled: bool = False
+    telegram_bot_token: SecretStr = SecretStr("")
+    telegram_chat_id: str = Field(default="", repr=False)
+    telegram_public_origin: str = ""
 
     tbank_demo_enabled: bool = False
     tbank_terminal_key: str = Field(default="", repr=False)
@@ -93,14 +99,27 @@ class Settings(BaseSettings):
                 or not self.tbank_password.get_secret_value().strip()
             ):
                 raise ValueError("Для эквайринга нужны ключ тестового терминала DEMO и пароль")
-            if not _tbank_callback_url(self.tbank_public_origin, origin=True):
+            if not _integration_url(self.tbank_public_origin, origin=True, allow_loopback=True):
                 raise ValueError(
                     "TBANK_PUBLIC_ORIGIN должен быть HTTPS origin или адресом localhost"
                 )
-            if self.tbank_notification_url and not _tbank_callback_url(
+            if self.tbank_notification_url and not _integration_url(
                 self.tbank_notification_url, origin=False
             ):
                 raise ValueError("TBANK_NOTIFICATION_URL должен вести на внешний HTTPS обработчик")
+        return self
+
+    @model_validator(mode="after")
+    def telegram_configuration(self):
+        if self.telegram_order_notifications_enabled:
+            if not re.fullmatch(
+                r"[1-9][0-9]*:[A-Za-z0-9_-]+", self.telegram_bot_token.get_secret_value()
+            ):
+                raise ValueError("Для уведомлений требуется TELEGRAM_BOT_TOKEN от BotFather")
+            if not re.fullmatch(r"-[1-9][0-9]{0,15}", self.telegram_chat_id):
+                raise ValueError("TELEGRAM_CHAT_ID должен быть отрицательным числовым ID группы")
+            if not _integration_url(self.telegram_public_origin, origin=True):
+                raise ValueError("TELEGRAM_PUBLIC_ORIGIN должен быть публичным HTTPS origin сайта")
         return self
 
     @model_validator(mode="after")

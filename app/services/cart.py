@@ -13,7 +13,7 @@ from sqlalchemy import false, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.models import CartItem, Customer, Order, OrderItem, PriceOffer
+from app.models import CartItem, Customer, Order, OrderItem, PriceOffer, TelegramOrderNotification
 from app.services.pricing.base import PriceProviderError, normalize_code
 from app.services.pricing.policy import PricePolicy
 from app.services.pricing.service import PricingService, latest_generation, utc_timestamp
@@ -378,6 +378,15 @@ async def checkout(
     session.add(order)
     await session.flush()
     order.number = f"DAP-{10000 + order.id}"
+    if get_settings().telegram_order_notifications_enabled and not tbank_demo:
+        session.add(
+            TelegramOrderNotification(
+                order_id=order.id,
+                number=order.number,
+                total=order.total,
+                quantity=sum(i.qty for i in items),
+            )
+        )
     await session.commit()
     await session.refresh(order)
     return order
