@@ -100,6 +100,15 @@ def line(c, oid, **data):
     )
 
 
+def rendered_line_form(html):
+    form = re.search(r'<form method="post" action="([^"]+)"[^>]*>(.*?)</form>', html, re.DOTALL)
+    assert form is not None and "<button" in form[2]
+    # Older open tabs submit to form.action, which a named control would shadow.
+    assert 'name="action"' not in form[2]
+    fields = dict(re.findall(r'<input\b[^>]* name="([^"]+)"[^>]* value="([^"]*)"', form[2]))
+    return form[1], fields
+
+
 def receipt(c, product_id=1, qty=5, cost="40"):
     return post(
         c,
@@ -197,6 +206,49 @@ def test_draft_visibility_quick_product_discount_and_dates(crm, db_sessionmaker)
         return o.total, o.supplier_status, await s.scalar(select(func.count(Product.id)))
 
     assert query(db_sessionmaker, state) == (Decimal("180.02"), "disabled", 1)
+
+
+def test_edit_quantity_in_order_row_and_prices_in_details(crm):
+    oid = make_order(crm)
+    assert line(crm, oid, qty="1").status_code == 200
+    assert save(crm, oid, discount="10").status_code == 200
+    path = f"/crm/orders/{oid}"
+    card = crm.get(path, params={"dialog": "1"}).text
+    row = next(row for row in re.findall(r"<tr>(.*?)</tr>", card, re.DOTALL) if "TEST-1" in row)
+    qty_cell = re.findall(r"<td>(.*?)</td>", row, re.DOTALL)[4]
+    target, fields = rendered_line_form(qty_cell)
+    assert fields["qty"] == "1" and "price" not in fields and "cost" not in fields
+    update = {**fields, "qty": "2"}
+    saved = crm.post(target, data=update)
+    assert saved.status_code == 200 and saved.url.path == path
+    assert "Итого: 180.02" in saved.text
+    assert crm.post(target, data=update).status_code == 200
+    assert version(crm, oid) == str(int(fields["version"]) + 1)
+    stale = {**update, "request_key": secrets.token_hex(16), "qty": "3"}
+    assert crm.post(target, data=stale).status_code == 409
+
+    editor = next(
+        d
+        for d in re.findall(r"<details>(.*?)</details>", saved.text, re.DOTALL)
+        if 'name="price"' in d
+    )
+    price_target, prices = rendered_line_form(editor)
+    assert prices["price"] == "100.01" and prices["cost"] == "40.00" and "qty" not in prices
+    saved = crm.post(price_target, data={**prices, "price": "50", "cost": "25"})
+    assert saved.status_code == 200 and saved.url.path == path
+    assert "Итого: 90.00" in saved.text and 'value="25.00"' in saved.text
+
+
+def test_legacy_line_save_and_delete(crm):
+    oid = make_order(crm)
+    assert line(crm, oid).status_code == 200
+    path = f"/crm/orders/{oid}/lines/1"
+    full = {"action": "save", "qty": "3", "price": "60", "cost": "20", "version": version(crm, oid)}
+    saved = post(crm, path, full)
+    assert saved.status_code == 200 and "Итого: 180.00" in saved.text
+    deleted = post(crm, path, {"action": "delete", "version": version(crm, oid)})
+    assert deleted.status_code == 200 and "TEST-1" not in deleted.text
+    assert "Итого: 0.00" in deleted.text
 
 
 def test_duplicate_order_and_stale_edit_are_safe(crm, db_sessionmaker):
@@ -441,10 +493,10 @@ def test_edit_order_after_print_preserves_issued_document(crm, kind):
     assert post(crm, order_path + "/lines/2", edit).status_code == 200
     card = crm.get(order_path, params={"dialog": "1"}).text
     row = next(row for row in re.findall(r"<tr>(.*?)</tr>", card, re.DOTALL) if "TEST-1" in row)
-    delete = re.search(r'<form method="post" action="([^"]+)"[^>]*>(.*?)</form>', row, re.DOTALL)
-    assert delete is not None and ">Удалить</button>" in delete[2]
-    fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]+)">', delete[2]))
-    updated = crm.post(delete[1], data=fields)
+    first_cell = re.findall(r"<td>(.*?)</td>", row, re.DOTALL)[0]
+    assert ">Удалить</button>" in first_cell
+    target, fields = rendered_line_form(first_cell)
+    updated = crm.post(target, data=fields)
     assert updated.status_code == 200 and updated.url.path == order_path
     assert "TEST-1" not in updated.text and "TEST-2" in updated.text
     assert save(crm, oid, discount="10").status_code == 200

@@ -29,6 +29,8 @@ async def get_order(session, order_id, lock=False):
     order = await session.scalar(query)
     if order is None:
         raise HTTPException(404, "Заказ не найден")
+    if lock and order.tbank_demo:
+        raise HTTPException(409, "Тестовый заказ доступен только для просмотра")
     meta = await session.get(OrderMeta, order_id, populate_existing=True)
     return order, meta
 
@@ -273,14 +275,19 @@ async def edit_line(session, user, order, meta, item_id, data):
     if item is None:
         raise HTTPException(404, "Позиция не найдена")
     line = await session.get(OrderLineMeta, item.id)
-    if data.get("action") == "delete":
+    action = data.get("line_action", data.get("action", "save"))
+    if action == "delete":
         require_items(order.status, len(order.items) - 1)
         await session.delete(line)
         order.items.remove(item)
+    elif action in ("quantity", "prices", "save"):
+        if action in ("quantity", "save"):
+            item.qty = integer(data.get("qty"), 1, 100000)
+        if action in ("prices", "save"):
+            line.base_price = money(data.get("price"))
+            item.supplier_price = money(data.get("cost"))
     else:
-        item.qty = integer(data.get("qty"), 1, 100000)
-        line.base_price = money(data.get("price"))
-        item.supplier_price = money(data.get("cost"))
+        raise HTTPException(422, "Неизвестное действие с позицией")
     await session.flush()
     await recalculate(session, order, meta)
     meta.version += 1
@@ -290,5 +297,5 @@ async def edit_line(session, user, order, meta, item_id, data):
         "order.line.edit",
         order.id,
         item_id=item_id,
-        action_name=str(data.get("action", "save")),
+        action_name=action,
     )

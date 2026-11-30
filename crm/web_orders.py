@@ -8,6 +8,7 @@ from sqlalchemy.orm import selectinload
 
 from app.db import get_session
 from app.models import Customer, Order, ReturnLine, ReturnRequest
+from app.services import acquiring
 from app.services import returns as returns_service
 from app.services.settlements import customer_totals
 from crm import orders, return_credits
@@ -186,6 +187,15 @@ async def detail(
     session: AsyncSession = Depends(get_session),
 ):
     order, meta = await orders.get_order(session, order_id)
+    if order.tbank_demo:
+        return render(
+            request,
+            user,
+            "test_payment.html",
+            active="orders",
+            order=order,
+            payment=await acquiring.payment_view(session, order.id),
+        )
     line_meta = {
         m.item_id: m
         for m in (

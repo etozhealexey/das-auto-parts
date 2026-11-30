@@ -94,7 +94,7 @@
                     <form method="post" action="/crm/orders/{{ order.id }}/lines/{{ i.id }}">
                       {{ hidden() }}
                       <input type="hidden" name="version" value="{{ meta.version }}">
-                      <input type="hidden" name="action" value="delete">
+                      <input type="hidden" name="line_action" value="delete">
                       <button type="submit" class="danger light" data-confirm="Удалить позицию {{ i.brand }} {{ i.code }} из заказа?">Удалить</button>
                     </form>
                   {% else %}
@@ -105,24 +105,35 @@
               <td>{{ i.supplier or '—' }}</td>
               <td>{{ i.supplier_price|money }}</td>
               <td>{{ i.price|money }}</td>
-              <td>{{ i.qty }}</td>
+              <td>
+                {% if line_lock_reason %}
+                  {{ i.qty }}
+                {% else %}
+                  <form method="post" action="/crm/orders/{{ order.id }}/lines/{{ i.id }}" class="line-quantity">
+                    {{ hidden() }}
+                    <input type="hidden" name="version" value="{{ meta.version }}">
+                    <input type="hidden" name="line_action" value="quantity">
+                    <input type="number" name="qty" min="1" max="100000" value="{{ i.qty }}" aria-label="Количество {{ i.brand }} {{ i.code }}" required>
+                    <button type="submit" class="light" aria-label="Сохранить количество {{ i.brand }} {{ i.code }}">Сохранить</button>
+                  </form>
+                {% endif %}
+              </td>
               <td>{{ i.total|money }}</td>
             </tr>
             {% if not line_lock_reason %}
               <tr>
                 <td colspan="6">
                   <details>
-                    <summary>Изменить позицию</summary>
+                    <summary>Изменить цены</summary>
                     <form method="post" action="/crm/orders/{{ order.id }}/lines/{{ i.id }}" class="inline">
                       {{ hidden() }}
                       <input type="hidden" name="version" value="{{ meta.version }}">
-                      <label>Количество<input name="qty" type="number" min="1" max="100000" value="{{ i.qty }}" required>
-                      </label>
+                      <input type="hidden" name="line_action" value="prices">
                       <label>Цена до скидки<input name="price" type="number" min="0" step="0.01" value="{{ line_meta[i.id].base_price }}" required>
                       </label>
                       <label>Закупка<input name="cost" type="number" min="0" step="0.01" value="{{ i.supplier_price }}" required>
                       </label>
-                      <button name="action" value="save">Сохранить</button>
+                      <button type="submit">Сохранить</button>
                     </form>
                   </details></td>
               </tr>

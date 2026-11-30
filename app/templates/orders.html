@@ -11,10 +11,10 @@
       {% for o in orders %}
         <tr>
           <td class="mono"><a href="/orders/{{ o.id }}"><b>{{ o.number }}</b></a></td>
-          <td><span class="tag-pill orange">В работе</span></td>
+          <td><span class="tag-pill orange">{{ 'Тестовый заказ' if o.tbank_demo else 'В работе' }}</span></td>
           <td class="num">{{ o.created_at|date('%d.%m.%Y') }}</td>
           <td class="price">{{ o.total|money }}</td>
-          <td><a class="btn ghost small" href="/orders/{{ o.id }}/return" data-return-open>Оформить возврат</a></td>
+          <td>{% if o.tbank_demo %}—{% else %}<a class="btn ghost small" href="/orders/{{ o.id }}/return" data-return-open>Оформить возврат</a>{% endif %}</td>
         </tr>
       {% endfor %}
       </tbody>

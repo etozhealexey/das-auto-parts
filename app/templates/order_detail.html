@@ -4,7 +4,7 @@
 <div class="wrap section" style="padding-top:28px;">
   <div class="section-head">
     <h1 class="page-title" style="margin:0;">Заказ {{ order.number }}</h1>
-    <span class="tag-pill orange">В работе</span>
+    <span class="tag-pill orange">{{ 'Тестовый заказ' if order.tbank_demo else 'В работе' }}</span>
   </div>
   <div class="cart-layout">
     <div class="panel" style="padding:0;">
@@ -30,13 +30,39 @@
       <div class="summary-row"><span>Контакт</span><b>{{ order.contact_name }}, {{ order.phone }}</b></div>
       {% if order.comment %}<div class="summary-row"><span>Комментарий</span><b>{{ order.comment }}</b></div>{% endif %}
       <div class="summary-row total"><span>Итого</span><b>{{ order.total|money }}</b></div>
+      {% if order.tbank_demo %}
+      <h3 class="form-title">Тестовая оплата через Т-Банк</h3>
+      <p aria-live="polite">{{ payment.label }}</p>
+      {% if settings.tbank_demo_enabled %}
+        {% if request.query_params.get('payment_issue') == 'start' %}
+        <p class="field-error" role="alert">Заказ сохранён. Открыть платёжную форму не удалось. {% if payment.can_start %}Попробуйте перейти к оплате ещё раз.{% elif payment.can_refresh %}Проверьте статус в банке.{% endif %}</p>
+        {% elif request.query_params.get('payment_issue') == 'refresh' %}
+        <p class="field-error" role="alert">Получить статус из банка не удалось. Повторите проверку позже.</p>
+        {% endif %}
+        {% if payment.can_start %}
+        <form method="post" action="/orders/{{ order.id }}/payments/tbank/start">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button type="submit" class="btn">{{ payment.action_label }}</button>
+        </form>
+        {% endif %}
+        {% if payment.can_refresh %}
+        <form method="post" action="/orders/{{ order.id }}/payments/tbank/refresh">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button type="submit" class="btn ghost small">Проверить статус в банке</button>
+        </form>
+        {% endif %}
+      {% else %}
+        <p class="muted">Тестовая оплата отключена.</p>
+      {% endif %}
+      {% else %}
       <a class="btn ghost small" href="/orders/{{ order.id }}/return" data-return-open>Оформить возврат</a>
       <a class="link" href="/returns">Мои заявки на возврат</a>
+      {% endif %}
       <a class="link" href="/orders">← Все заказы</a>
     </div>
   </div>
 </div>
-{% include 'partials/return_dialog.html' %}
+{% if not order.tbank_demo %}{% include 'partials/return_dialog.html' %}{% endif %}
 {% endblock %}
 
 {% block scripts %}<script src="{{ url_for('static', path='js/returns.js') }}"></script>{% endblock %}

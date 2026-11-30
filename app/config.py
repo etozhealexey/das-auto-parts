@@ -1,12 +1,44 @@
+import re
 from functools import lru_cache
+from ipaddress import ip_address
 from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def _tbank_callback_url(value: str, *, origin: bool) -> bool:
+    if not value or any(c.isspace() or ord(c) < 32 or c in "\\?#" for c in value):
+        return False
+    try:
+        url = urlsplit(value)
+        host = url.hostname or ""
+        port = url.port
+    except ValueError:
+        return False
+    if not host or url.username is not None or url.password is not None:
+        return False
+    try:
+        address = ip_address(host)
+    except ValueError:
+        loopback = host == "localhost"
+        public = bool(
+            re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}", host)
+        ) and not host.endswith((".local", ".localhost", ".internal"))
+    else:
+        loopback, public = address.is_loopback, address.is_global
+    if origin:
+        return url.path in ("", "/") and (
+            (loopback and url.scheme in ("http", "https")) or (public and url.scheme == "https")
+        )
+    return public and url.scheme == "https" and port in (None, 443) and bool(url.path.strip("/"))
+
+
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env", env_file_encoding="utf-8", extra="ignore", hide_input_in_errors=True
+    )
 
     database_url: str = "postgresql+asyncpg://dasauto:dasauto@localhost:5432/dasauto"
     app_env: Literal["local", "production"] = "local"
@@ -30,6 +62,13 @@ class Settings(BaseSettings):
     price_markup_percent: float = 15.0  # наценка к цене поставщика, %
     delivery_extra_days: int = 1  # сдвиг сроков поставки относительно поставщика, дней
 
+    tbank_demo_enabled: bool = False
+    tbank_terminal_key: str = Field(default="", repr=False)
+    tbank_password: SecretStr = SecretStr("")
+    tbank_public_origin: str = ""
+    tbank_notification_url: str = ""
+    tbank_ca_file: str = ""
+
     # Прайс-лист склада autoeuro (ZIP с CSV) для каталога по брендам и категориям.
     # Ссылка выдаётся в кабинете autoeuro → Настройки → Прайс-лист; пусто — импорт выключен
     price_list_url: str = ""
@@ -42,6 +81,27 @@ class Settings(BaseSettings):
     site_phone: str = "8-800-700-95-70"
     timezone: str = "Europe/Moscow"  # в каком поясе показывать даты и сроки
 
+    @model_validator(mode="after")
+    def demo_acquiring_safety(self):
+        if self.tbank_demo_enabled:
+            if self.app_env != "local" or self.supplier_orders_enabled:
+                raise ValueError(
+                    "Эквайринг DEMO требует APP_ENV=local и SUPPLIER_ORDERS_ENABLED=false"
+                )
+            if (
+                not re.fullmatch(r"[A-Za-z0-9_-]{1,60}DEMO", self.tbank_terminal_key)
+                or not self.tbank_password.get_secret_value().strip()
+            ):
+                raise ValueError("Для эквайринга нужны ключ тестового терминала DEMO и пароль")
+            if not _tbank_callback_url(self.tbank_public_origin, origin=True):
+                raise ValueError(
+                    "TBANK_PUBLIC_ORIGIN должен быть HTTPS origin или адресом localhost"
+                )
+            if self.tbank_notification_url and not _tbank_callback_url(
+                self.tbank_notification_url, origin=False
+            ):
+                raise ValueError("TBANK_NOTIFICATION_URL должен вести на внешний HTTPS обработчик")
+        return self
 
     @model_validator(mode="after")
     def production_safety(self):

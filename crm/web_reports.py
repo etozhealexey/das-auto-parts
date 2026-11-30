@@ -137,7 +137,12 @@ async def report_data(session, start, end):
         await session.execute(
             select(Order, stamp)
             .outerjoin(OrderMeta, OrderMeta.order_id == Order.id)
-            .where(Order.status.in_(["done", "shipped"]), stamp >= since, stamp < until)
+            .where(
+                Order.tbank_demo.is_(False),
+                Order.status.in_(["done", "shipped"]),
+                stamp >= since,
+                stamp < until,
+            )
             .options(selectinload(Order.items), selectinload(Order.customer))
         )
     ).all()
@@ -178,7 +183,7 @@ async def report_data(session, start, end):
     statuses = (
         await session.execute(
             select(Order.status, func.count(Order.id), func.sum(Order.total))
-            .where(Order.created_at >= since, Order.created_at < until)
+            .where(Order.tbank_demo.is_(False), Order.created_at >= since, Order.created_at < until)
             .group_by(Order.status)
         )
     ).all()

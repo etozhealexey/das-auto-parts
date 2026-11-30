@@ -133,9 +133,14 @@ class CheckoutForm:
     phone: str
     address: str = ""
     comment: str = ""
+    payment_method: str = "standard"
 
     def validate(self) -> dict[str, str]:
         errors: dict[str, str] = {}
+        if self.payment_method != "standard" and not (
+            self.payment_method == "tbank_demo" and get_settings().tbank_demo_enabled
+        ):
+            errors["payment_method"] = "Выберите доступный способ оформления заказа"
         if self.delivery_method != "delivery":
             errors["delivery_method"] = "Доступна только доставка по адресу"
         if len(self.address.strip()) < 5:
@@ -336,13 +341,16 @@ async def checkout(
         # Новые условия сохраняются, но заказ требует отдельного подтверждения.
         await session.commit()
         raise CheckoutReview(messages)
-    send_to_supplier = get_settings().supplier_orders_enabled
+    tbank_demo = form.payment_method == "tbank_demo"
+    send_to_supplier = get_settings().supplier_orders_enabled and not tbank_demo
+    disabled_message = "Тестовый заказ Т-Банка" if tbank_demo else DISABLED_MESSAGE
     order = Order(
         customer_id=customer.id,
         number=f"TMP-{uuid4().hex[:24]}",
         status="new",
         supplier_status="queued" if send_to_supplier else "disabled",
-        supplier_message=None if send_to_supplier else DISABLED_MESSAGE,
+        supplier_message=None if send_to_supplier else disabled_message,
+        tbank_demo=tbank_demo,
         total=cart_total(items),
         delivery_method=form.delivery_method,
         address=form.address.strip() or None,

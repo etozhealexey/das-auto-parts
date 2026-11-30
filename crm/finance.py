@@ -51,7 +51,12 @@ async def record(session, user, data, customer_id=None):
     order_id = integer(data["order_id"]) if data.get("order_id") else None
     if order_id:
         order = await session.scalar(select(Order).where(Order.id == order_id).with_for_update())
-        if not order or order.customer_id != party_id or order.status in ("draft", "cancelled"):
+        if (
+            not order
+            or order.tbank_demo
+            or order.customer_id != party_id
+            or order.status in ("draft", "cancelled")
+        ):
             raise HTTPException(422, "Выберите действующий заказ этого контрагента")
     rows = await accounts(session, [account_id] + ([target_id] if target_id else []))
     balance(rows[account_id], amount if kind == "income" else -amount)

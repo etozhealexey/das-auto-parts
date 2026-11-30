@@ -1,0 +1,17 @@
+{% extends 'dialog_base.html' if request.query_params.get('dialog') else 'base.html' %}
+{% block content %}
+<div class="page-head">
+  <div><p class="eyebrow">Тестовый заказ с сайта</p><h1>{{ order.number }}</h1></div>
+</div>
+<section class="panel">
+  <h2>Тестовая оплата</h2>
+  <p>Т-Банк · <strong>{{ payment.label }}</strong></p>
+  <p>Покупатель: {{ order.customer.name }}</p>
+  <ul>
+    {% for item in order.items %}
+      <li>{{ item.brand }} {{ item.code }} · {{ item.qty }} × {{ item.price|money }} = {{ item.total|money }}</li>
+    {% endfor %}
+  </ul>
+  <p><strong>Итого: {{ order.total|money }}</strong></p>
+</section>
+{% endblock %}

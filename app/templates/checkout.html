@@ -36,6 +36,15 @@
         <span class="field-label">Комментарий к заказу</span>
         <textarea name="comment" rows="3">{{ values.comment }}</textarea>
       </label>
+      {% if settings.tbank_demo_enabled %}
+      <h3 class="form-title" id="payment-title">Способ оформления</h3>
+      <div class="radio-row" role="radiogroup" aria-labelledby="payment-title">
+        <label class="radio"><input type="radio" name="payment_method" value="standard"{% if values.payment_method != 'tbank_demo' %} checked{% endif %}> Обычный заказ</label>
+        <label class="radio"><input type="radio" name="payment_method" value="tbank_demo"{% if values.payment_method == 'tbank_demo' %} checked{% endif %}> Тестовая оплата картой через Т-Банк</label>
+        <small class="muted">Для тестового заказа используйте тестовую карту. Деньги не списываются, товар не отправляется.</small>
+      </div>
+      {% endif %}
+      {% if errors.get('payment_method') %}<p class="field-error" role="alert">{{ errors.payment_method }}</p>{% endif %}
       <div class="form-actions">
         <button class="btn" type="submit">Подтвердить заказ</button>
         <a class="link" href="/cart">Вернуться в корзину</a>

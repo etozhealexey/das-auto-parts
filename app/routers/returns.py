@@ -24,7 +24,8 @@ def private(response):
 
 async def owned_order(session, order_id, customer):
     order = await session.scalar(select(Order).where(
-        Order.id == order_id, Order.customer_id == customer.id, Order.status != "draft"
+        Order.id == order_id, Order.customer_id == customer.id, Order.status != "draft",
+        Order.tbank_demo.is_(False),
     ).options(selectinload(Order.items)))
     if order is None:
         raise HTTPException(404, "Заказ не найден")

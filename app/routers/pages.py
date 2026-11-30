@@ -12,6 +12,7 @@ from app.db import get_session
 from app.deps import get_current_customer, login_redirect
 from app.models import Customer, Estimate, NewsItem, Order, Promo, Vehicle
 from app.routers.api import refresh_limit
+from app.services.acquiring import payment_view
 from app.services.cart import delivery_range
 from app.services.pricelist import catalog
 from app.services.pricing import PriceProviderError, get_pricing_service
@@ -139,7 +140,11 @@ async def order_detail(
     )
     if order is None:
         raise HTTPException(status_code=404, detail="Заказ не найден")
-    return render(request, "order_detail.html", active="orders", customer=customer, order=order, created=created, delivery_range=delivery_range)
+    payment = await payment_view(session, order_id) if order.tbank_demo else None
+    return render(
+        request, "order_detail.html", active="orders", customer=customer, order=order,
+        created=created, delivery_range=delivery_range, payment=payment,
+    )
 
 
 @router.get("/promo", response_class=HTMLResponse)

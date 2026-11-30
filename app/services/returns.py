@@ -61,7 +61,7 @@ async def create_request(session, customer_id, order_id, request_key, reason, co
         select(Order).where(Order.id == order_id, Order.customer_id == customer_id)
         .options(selectinload(Order.items)).with_for_update().execution_options(populate_existing=True)
     )
-    if order is None:
+    if order is None or order.tbank_demo:
         raise ReturnError("Заказ не найден", 404)
     if not re.fullmatch(r"[a-f0-9]{32}", request_key):
         raise ReturnError("Обновите форму заявки и повторите отправку")

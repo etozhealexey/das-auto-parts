@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -20,6 +21,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     column,
+    false,
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -170,6 +172,8 @@ class Order(Base):
     comment: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
+    tbank_demo: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+
     # Передача заказа поставщику (autoeuro) от имени нашего аккаунта
     supplier: Mapped[str | None] = mapped_column(String(30))
     supplier_status: Mapped[str] = mapped_column(
@@ -184,6 +188,27 @@ class Order(Base):
     items: Mapped[list["OrderItem"]] = relationship(
         back_populates="order", cascade="all, delete-orphan", order_by="OrderItem.id"
     )
+
+
+class PaymentAttempt(Base):
+    """Попытка DEMO-оплаты одного заказа. Статус присваивает банк."""
+
+    __tablename__ = "tbank_demo_attempts"
+    __table_args__ = (
+        UniqueConstraint("terminal_digest", "payment_id", name="uq_tbank_demo_terminal_payment"),
+        CheckConstraint("amount > 0", name="ck_tbank_demo_amount"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id", ondelete="CASCADE"), index=True)
+    bank_order_id: Mapped[str] = mapped_column(String(32), unique=True)
+    terminal_digest: Mapped[str] = mapped_column(String(64))
+    init_not_created: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    amount: Mapped[int] = mapped_column(BigInteger)  # Копейки, зафиксированные до вызова Init.
+    payment_id: Mapped[str | None] = mapped_column(String(20))
+    status: Mapped[str | None] = mapped_column(String(24))
+    payment_url: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class OrderItem(Base):

@@ -16,7 +16,7 @@ def credited_lines():
 
 def customer_totals(customer_id=None):
     orders = select(Order.customer_id, Order.total.label("amount")).where(
-        Order.status.notin_(("draft", "cancelled"))
+        Order.status.notin_(("draft", "cancelled")), Order.tbank_demo.is_(False)
     )
     credits = (
         select(ReturnRequest.customer_id, (-ReturnCredit.price * ReturnCredit.qty).label("amount"))
@@ -54,7 +54,11 @@ def customer_totals(customer_id=None):
 
 
 async def statement(session, customer_id, include_drafts=False):
-    orders = select(Order).where(Order.customer_id == customer_id).order_by(Order.id.desc())
+    orders = (
+        select(Order)
+        .where(Order.customer_id == customer_id, Order.tbank_demo.is_(False))
+        .order_by(Order.id.desc())
+    )
     if not include_drafts:
         orders = orders.where(Order.status != "draft")
     totals = (await session.execute(customer_totals(customer_id))).one()

@@ -35,7 +35,7 @@ DISABLED_MESSAGE = 'Отправка поставщику выключена (SU
 def awaiting_dispatch():
     # Legacy failed attempts may already be accepted. Only new, explicitly safe
     # failures can be retried. Leave historical records untouched for reconciliation.
-    return Order.supplier_status.in_(("queued", "retryable"))
+    return Order.supplier_status.in_(("queued", "retryable")) & Order.tbank_demo.is_(False)
 
 
 def build_comment(order: Order) -> str:

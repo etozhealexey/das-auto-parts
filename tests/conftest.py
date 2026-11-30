@@ -8,6 +8,12 @@ import os
 
 os.environ["DATABASE_URL"] = "postgresql+asyncpg://test:test@localhost:5432/test"
 os.environ["PRICE_PROVIDER"] = "demo"
+os.environ["TBANK_DEMO_ENABLED"] = "false"
+os.environ["TBANK_TERMINAL_KEY"] = ""
+os.environ["TBANK_PASSWORD"] = ""
+os.environ["TBANK_PUBLIC_ORIGIN"] = "http://localhost:8000"
+os.environ["TBANK_NOTIFICATION_URL"] = ""
+os.environ["TBANK_CA_FILE"] = ""
 os.environ["PRICE_LIST_URL"] = ""
 os.environ["SUPPLIER_ORDERS_ENABLED"] = "false"
 os.environ["AUTOEURO_API_KEY"] = ""
