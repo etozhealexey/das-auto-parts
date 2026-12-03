@@ -9,7 +9,7 @@ from app.csrf import require_csrf
 from app.db import get_session
 from app.deps import get_cart_token, get_current_customer, login_redirect
 from app.models import Customer
-from app.routers.acquiring import start_demo_payment
+from app.routers.acquiring import start_order_payment
 from app.services import cart as cart_service
 from app.services.cart import CartError, CheckoutForm, CheckoutReview
 from app.services.pricing import get_pricing_service
@@ -222,7 +222,7 @@ async def checkout_submit(
     except CartError:
         return RedirectResponse("/cart", status_code=303)
     if order.tbank_demo:
-        return await start_demo_payment(session, order)
+        return await start_order_payment(session, order)
     # Заказ уходит поставщику после ответа клиенту; при сбое его дожмёт фоновый цикл
     if order.supplier_status == 'queued':
         background.add_task(send_order_by_id, order.id)

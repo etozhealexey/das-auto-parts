@@ -141,7 +141,7 @@ class CashEntry(Base):
     reference: Mapped[str] = mapped_column(String(150))
     comment: Mapped[str] = mapped_column(String(500), default="")
     reversal_of: Mapped[int | None] = mapped_column(ForeignKey("crm_cash_entries.id"), unique=True)
-    actor_id: Mapped[int] = mapped_column(ForeignKey("customers.id"))
+    actor_id: Mapped[int | None] = mapped_column(ForeignKey("customers.id"))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), index=True
     )

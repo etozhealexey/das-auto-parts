@@ -449,3 +449,316 @@ async def test_init_accepts_host_returned_by_demo_terminal():
     url = "https://pay.linksecurepayment.com/test-form"
     payment = await fake(BASE | {"PaymentURL": url}).init("shop-1", 1100, shop_order_id=17)
     assert payment.payment_url == url
+
+
+def live_config(**overrides):
+    return config(
+        **(
+            {
+                "app_env": "production",
+                "session_https_only": True,
+                "secret_key": "x" * 40,
+                "allowed_hosts": ["parts.example.org"],
+                "tbank_demo_enabled": False,
+                "tbank_live_enabled": True,
+                "tbank_terminal_key": "unit-terminal",
+                "tbank_public_origin": "https://parts.example.org",
+                "tbank_notification_url": "https://parts.example.org/payments/tbank/notification",
+                "tbank_receipt_mode": "tbank",
+                "tbank_receipt_taxation": "usn_income",
+                "tbank_receipt_tax": "vat5",
+                "tbank_receipt_payment_method": "full_prepayment",
+                "tbank_receipt_ffd": "1.2",
+            }
+            | overrides
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"app_env": "local"},
+        {"tbank_terminal_key": ""},
+        {"tbank_terminal_key": "123DEMO"},
+        {"tbank_live_enabled": False, "tbank_terminal_key": "unitdemo"},
+        {"tbank_demo_enabled": True},
+        {"tbank_password": "  "},
+        {"tbank_public_origin": "http://parts.example.org"},
+        {"tbank_public_origin": "http://localhost"},
+        {"allowed_hosts": ["other.example.org"]},
+        {"tbank_notification_url": ""},
+        {"tbank_notification_url": "https://other.example.org/payments/tbank/notification"},
+        {"tbank_notification_url": "https://parts.example.org/unrelated"},
+        {"tbank_receipt_mode": ""},
+        {"tbank_receipt_mode": "false"},
+        {"tbank_receipt_taxation": ""},
+        {"tbank_receipt_tax": ""},
+        {"tbank_receipt_tax": "vat999"},
+        {"tbank_receipt_ffd": ""},
+        {"tbank_receipt_payment_method": ""},
+    ],
+)
+def test_live_configuration_fails_closed(patch):
+    with pytest.raises(ValidationError) as error:
+        live_config(**patch)
+    assert "unit-fixture" not in str(error.value)
+
+
+def part(name="Фильтр", price="3.23", qty=3):
+    from decimal import Decimal
+
+    from app.models import OrderItem
+
+    return OrderItem(name=name, brand="MANN", code="A123", price=Decimal(price), qty=qty)
+
+
+@pytest.mark.parametrize(
+    ("ffd", "receipt_fields", "item_fields"),
+    [
+        ("1.2", {"FfdVersion": "1.2"}, {"MeasurementUnit": "шт"}),
+        ("1.05", {}, {}),
+    ],
+)
+async def test_live_init_contains_all_discounted_goods_and_signed_total(
+    ffd, receipt_fields, item_fields
+):
+    settings = live_config(tbank_receipt_ffd=ffd)
+
+    def respond(request):
+        body = json.loads(request.content)
+        assert body.pop("Token") == json.loads(signed(body))["Token"]
+        assert body["Amount"] == 1100
+        expected = {
+            "PaymentObject": "commodity",
+            "PaymentMethod": "full_prepayment",
+            "Tax": "vat5",
+            **item_fields,
+        }
+        assert body["Receipt"] == {
+            **receipt_fields,
+            "Email": "buyer@example.org",
+            "Taxation": "usn_income",
+            "Items": [
+                expected | {"Name": "Фильтр", "Quantity": 3, "Price": 323, "Amount": 969},
+                expected | {"Name": "MANN A123", "Quantity": 1, "Price": 131, "Amount": 131},
+            ],
+        }
+        assert body["NotificationURL"] == settings.tbank_notification_url
+        assert body["SuccessURL"] == body["FailURL"] == "https://parts.example.org/orders/17"
+        return httpx.Response(200, json=BASE | {"TerminalKey": "unit-terminal", "PaymentURL": FORM})
+
+    client = TBankClient(settings, transport=httpx.MockTransport(respond))
+    assert client.is_live
+    receipt = client.prepare_receipt(
+        amount=1100, items=[part(), part("", "1.31", 1)], email="buyer@example.org", phone=None
+    )
+    assert (
+        await client.init("shop-1", 1100, shop_order_id=17, receipt=receipt)
+    ).payment_url == FORM
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"amount": 970},
+        {"items": []},
+        {"items": [part(price="3.231")]},
+        {"items": [part(price="-3.23")]},
+        {"items": [part(qty=0)]},
+        {"items": [part(qty=100000)]},
+        {"items": [part()] * 101},
+        {"email": None, "phone": "not a phone"},
+    ],
+)
+def test_unrepresentable_receipt_refused_before_init(patch):
+    from app.services.tbank import TBankInitNotSent
+
+    client = TBankClient(live_config())
+    with pytest.raises(TBankInitNotSent):
+        client.prepare_receipt(
+            **(
+                {"items": [part()], "amount": 969, "email": "buyer@example.org", "phone": None}
+                | patch
+            )
+        )
+
+
+def test_receipt_can_use_checkout_phone_when_email_unusable():
+    client = TBankClient(live_config())
+    receipt = client.prepare_receipt(
+        amount=969, items=[part()], email="bad", phone="8 (900) 123-45-67"
+    )
+    assert receipt["Phone"] == "+79001234567" and "Email" not in receipt
+
+
+async def test_bank_receipt_mode_requires_receipt_before_sending():
+    from app.services.tbank import TBankInitNotSent
+
+    def unexpected(request):
+        pytest.fail("Incomplete receipt reached HTTP transport")
+
+    client = TBankClient(live_config(), transport=httpx.MockTransport(unexpected))
+    with pytest.raises(TBankInitNotSent):
+        await client.init("shop-1", 1100, shop_order_id=17)
+
+
+async def test_external_fiscalization_explicitly_omits_bank_receipt():
+    def respond(request):
+        body = json.loads(request.content)
+        assert "Receipt" not in body and body["Amount"] == 1100
+        return httpx.Response(200, json=BASE | {"TerminalKey": "unit-terminal", "PaymentURL": FORM})
+
+    settings = live_config(
+        tbank_receipt_mode="external",
+        tbank_receipt_tax="",
+        tbank_receipt_ffd="",
+        tbank_receipt_taxation="",
+        tbank_receipt_payment_method="",
+    )
+    client = TBankClient(settings, transport=httpx.MockTransport(respond))
+    assert (
+        client.prepare_receipt(
+            amount=1100, items=[part(price="11.00", qty=1)], email=None, phone=None
+        )
+        is None
+    )
+    with pytest.raises(TBankError):
+        client.prepare_receipt(amount=100, items=[part()], email=None, phone=None)
+    assert (await client.init("shop-1", 1100, shop_order_id=17, receipt=None)).payment_url == FORM
+
+
+def test_live_notification_signed_by_correct_terminal_only():
+    signed_live = signed(BASE | {"TerminalKey": "unit-terminal", "Status": "CONFIRMED"})
+    assert parse_notification(signed_live, live_config()).status == "CONFIRMED"
+    with pytest.raises(TBankError):
+        parse_notification(signed(BASE), live_config())
+
+
+@pytest.mark.parametrize(
+    ("method", "allowed"),
+    [
+        ("full_prepayment", {"new", "confirmed"}),
+        ("full_payment", {"shipped", "done"}),
+        ("full_payment_on_consent", {"new", "confirmed"}),
+    ],
+)
+def test_receipt_method_matches_order_stage(method, allowed):
+    settings = live_config(tbank_receipt_payment_method=method)
+    assert {
+        status
+        for status in ("new", "confirmed", "shipped", "done", "cancelled", "draft")
+        if settings.tbank_can_issue_receipt(status)
+    } == allowed
+
+
+@pytest.mark.parametrize("ffd", ["1.05", "1.2"])
+def test_company_details_for_compatible_fiscal_format(ffd):
+    client = TBankClient(live_config(tbank_receipt_ffd=ffd))
+    receipt = client.prepare_receipt(
+        amount=969,
+        items=[part()],
+        email="buyer@example.org",
+        phone=None,
+        customer_name="ООО Покупатель",
+        customer_inn="7800000000",
+    )
+    if ffd == "1.2":
+        assert receipt["Customer"] == "ООО Покупатель"
+        assert receipt["CustomerInn"] == "7800000000"
+    else:
+        assert "Customer" not in receipt and "CustomerInn" not in receipt
+
+
+@pytest.mark.parametrize(
+    ("code", "patch", "retryable"),
+    [
+        ("334", {}, True),
+        (334, {"OrderId": "shop-1", "TerminalKey": "unit-terminal", "Amount": 1100}, True),
+        ("308", {}, True),
+        ("309", {}, True),
+        ("310", {}, True),
+        ("329", {}, True),
+        ("334", {"OrderId": "other"}, False),
+        ("334", {"Amount": 1099}, False),
+        ("334", {"TerminalKey": "other"}, False),
+        ("334", {"PaymentId": "123"}, False),
+        ("334", {"PaymentURL": FORM}, False),
+        ("334", {"Status": "NEW"}, False),
+        ("311", {}, False),
+        ("312", {}, False),
+        ("3", {}, False),
+    ],
+)
+async def test_live_receipt_input_refusal_distinct_from_unknown_init(code, patch, retryable):
+    from app.services.tbank import TBankInitNotSent
+
+    def fail(request):
+        assert request.url.path == "/v2/Init" and "Receipt" in json.loads(request.content)
+        return httpx.Response(200, json={"Success": False, "ErrorCode": code, **patch})
+
+    client = TBankClient(live_config(), transport=httpx.MockTransport(fail))
+    receipt = client.prepare_receipt(
+        items=[part(price="11", qty=1)], amount=1100, email="buyer@example.org", phone=None
+    )
+    with pytest.raises(TBankError) as err:
+        await client.init("shop-1", 1100, shop_order_id=17, receipt=receipt)
+    assert isinstance(err.value, TBankInitNotSent) is retryable
+
+
+async def test_demo_receipt_refusal_unexpected_without_receipt_is_not_retryable():
+    from app.services.tbank import TBankInitNotSent
+
+    with pytest.raises(TBankError) as err:
+        await fake({"Success": False, "ErrorCode": "334"}).init("shop-1", 1100, shop_order_id=17)
+    assert not isinstance(err.value, TBankInitNotSent)
+
+
+@pytest.mark.parametrize(
+    ("live", "status", "accepted"),
+    [
+        (True, "REFUNDED", True),
+        (True, "REVERSED", True),
+        (True, "CONFIRMED", False),
+        (True, "PARTIAL_REFUNDED", False),
+        (False, "REFUNDED", False),
+    ],
+)
+async def test_zero_balance_only_for_full_live_refund_or_reversal(live, status, accepted):
+    settings = live_config() if live else config()
+    fields = BASE | {"TerminalKey": settings.tbank_terminal_key, "Amount": 0, "Status": status}
+    client = TBankClient(
+        settings, transport=httpx.MockTransport(lambda _: httpx.Response(200, json=fields))
+    )
+    notice = signed(fields | {"Amount": "0"})
+    if accepted:
+        assert (await client.get_state("82719")).amount == 0
+        assert parse_notification(notice, settings).amount == 0
+    else:
+        with pytest.raises(TBankError):
+            await client.get_state("82719")
+        with pytest.raises(TBankError):
+            parse_notification(notice, settings)
+
+
+async def test_missing_required_bank_receipt_in_external_mode_can_be_corrected():
+    from app.services.tbank import TBankInitNotSent
+
+    settings = live_config(
+        tbank_receipt_mode="external",
+        tbank_receipt_ffd="",
+        tbank_receipt_tax="",
+        tbank_receipt_taxation="",
+        tbank_receipt_payment_method="",
+    )
+
+    def rejected(request):
+        assert "Receipt" not in json.loads(request.content)
+        return httpx.Response(200, json={"Success": False, "ErrorCode": "309"})
+
+    client = TBankClient(settings, transport=httpx.MockTransport(rejected))
+    with pytest.raises(TBankInitNotSent):
+        await client.init("shop-1", 1100, shop_order_id=17)
+    with pytest.raises(TBankError) as error:
+        await client.get_state("82719")
+    assert not isinstance(error.value, TBankInitNotSent)

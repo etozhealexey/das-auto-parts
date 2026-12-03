@@ -1,4 +1,4 @@
-"""Одностадийная оплата через форму Т-Банка с локального DEMO-терминала."""
+"""Одностадийная оплата через форму Т-Банка."""
 
 import hashlib
 import hmac
@@ -6,11 +6,13 @@ import json
 import re
 import ssl
 from dataclasses import dataclass, field
+from decimal import Decimal
 from urllib.parse import urlsplit
 
 import httpx
 
 from app.config import Settings
+from app.models import OrderItem
 
 _API = "https://securepay.tinkoff.ru/v2"
 _FORM_HOSTS = {
@@ -26,7 +28,7 @@ class TBankError(Exception):
 
 
 class TBankInitNotSent(TBankError):
-    """Соединение до Init не установлено либо банк отклонил аутентификацию Init."""
+    """Init не был отправлен либо банк однозначно отклонил сам запрос."""
 
 
 @dataclass(frozen=True)
@@ -44,9 +46,9 @@ def _invalid() -> TBankError:
     return TBankError("Некорректные данные платежа Т-Банка")
 
 
-def _require_demo(settings: Settings) -> None:
-    if not settings.tbank_demo_enabled:
-        raise TBankError("Тестовый эквайринг выключен")
+def _require_acquiring(settings: Settings) -> None:
+    if not (settings.tbank_demo_enabled or settings.tbank_live_enabled):
+        raise TBankError("Эквайринг выключен")
 
 
 def _read_json(body: bytes) -> dict:
@@ -98,12 +100,19 @@ def _payment_id(value: object) -> str:
 
 
 def _payment(
-    fields: dict, order_id: str, terminal_key: str, *, payment_url: str | None = None
+    fields: dict,
+    order_id: str,
+    terminal_key: str,
+    *,
+    payment_url: str | None = None,
+    live: bool = False,
 ) -> BankPayment:
     amount = fields.get("Amount")
     status = fields.get("Status")
     success = fields.get("Success")
-    if type(amount) is not int or not 0 < amount <= 2**63 - 1:
+    # После полного возврата или отмены банк может передать текущий остаток.
+    minimum = 0 if live and success is True and status in ("REFUNDED", "REVERSED") else 1
+    if type(amount) is not int or not minimum <= amount <= 2**63 - 1:
         raise _invalid()
     if not isinstance(status, str) or not re.fullmatch(r"[A-Z0-9_]{1,20}", status):
         raise _invalid()
@@ -143,7 +152,7 @@ def validate_payment_url(value: object) -> str:
 
 
 def parse_notification(body: bytes, settings: Settings) -> BankPayment:
-    _require_demo(settings)
+    _require_acquiring(settings)
     fields = _read_json(body)
     provided = fields.get("Token")
     if (
@@ -157,20 +166,115 @@ def parse_notification(body: bytes, settings: Settings) -> BankPayment:
         raise _invalid()
     # Уведомления допускают сумму строкой. Сначала проверяем подпись исходных полей.
     amount = fields.get("Amount")
-    if isinstance(amount, str) and re.fullmatch(r"[1-9][0-9]{0,18}", amount):
+    if isinstance(amount, str) and re.fullmatch(r"0|[1-9][0-9]{0,18}", amount):
         fields["Amount"] = int(amount)
-    return _payment(fields, _order_id(fields.get("OrderId")), settings.tbank_terminal_key)
+    return _payment(
+        fields,
+        _order_id(fields.get("OrderId")),
+        settings.tbank_terminal_key,
+        live=settings.tbank_live_enabled,
+    )
+
+
+def _receipt_contact(email: str | None, phone: str | None) -> dict[str, str]:
+    email = (email or "").strip()
+    if len(email) <= 64 and re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        return {"Email": email}
+    number = re.sub(r"[ ()-]", "", (phone or "").strip())
+    if re.fullmatch(r"[78][0-9]{10}", number):
+        number = "+7" + number[1:]
+    if re.fullmatch(r"\+[1-9][0-9]{7,14}", number):
+        return {"Phone": number}
+    raise TBankInitNotSent("Для электронного чека требуется e-mail или телефон покупателя")
 
 
 class TBankClient:
     def __init__(self, settings: Settings, *, transport: httpx.AsyncBaseTransport | None = None):
-        _require_demo(settings)
+        _require_acquiring(settings)
         self.settings = settings
         self.transport = transport
 
     @property
     def terminal_key(self) -> str:
         return self.settings.tbank_terminal_key
+
+    @property
+    def is_live(self) -> bool:
+        return self.settings.tbank_live_enabled
+
+    def prepare_receipt(
+        self,
+        *,
+        items: list[OrderItem],
+        email: str | None,
+        phone: str | None,
+        amount: int,
+        customer_name: str | None = None,
+        customer_inn: str | None = None,
+        single_receipt: bool = False,
+    ) -> dict | None:
+        """Снимок сохранённых цен после скидки. Округление скидки уже выполнено магазином."""
+        if not self.is_live:
+            raise TBankInitNotSent("Чек доступен только при боевом эквайринге")
+        bank_receipt = self.settings.tbank_receipt_mode == "tbank"
+        method = self.settings.tbank_receipt_payment_method
+        if method == "full_payment_on_consent" and bank_receipt:
+            method = "full_payment" if single_receipt else "full_prepayment"
+        elif single_receipt:
+            raise TBankInitNotSent("Выбранный способ выдачи чека недоступен")
+        ffd = self.settings.tbank_receipt_ffd
+        if not items or (bank_receipt and len(items) > 100):
+            raise TBankInitNotSent("Недопустимое количество строк чека")
+        total = 0
+        lines = []
+        for item in items:
+            price = Decimal(str(item.price)) * 100
+            qty = item.qty
+            if (
+                not price.is_finite()
+                or price <= 0
+                or price != price.to_integral_value()
+                or type(qty) is not int
+                or qty <= 0
+                or (bank_receipt and qty > 99999)
+            ):
+                raise TBankInitNotSent("Недопустимая цена или количество товара")
+            line_total = int(price) * qty
+            total += line_total
+            if bank_receipt:
+                name = (item.name or "").strip() or " ".join(filter(None, (item.brand, item.code)))
+                name = " ".join(name.split())[:128]
+                if not name:
+                    raise TBankInitNotSent("Для чека требуется наименование товара")
+                line = {
+                    "Name": name,
+                    "Quantity": qty,
+                    "Price": int(price),
+                    "Amount": line_total,
+                    "PaymentObject": "commodity",
+                    "PaymentMethod": method,
+                    "Tax": self.settings.tbank_receipt_tax,
+                }
+                if ffd == "1.2":
+                    line["MeasurementUnit"] = "шт"
+                lines.append(line)
+        if type(amount) is not int or not 0 < amount <= 2**63 - 1 or total != amount:
+            raise TBankInitNotSent("Стоимость товаров отличается от суммы оплаты")
+        if not bank_receipt:
+            return None
+        receipt = {
+            "Taxation": self.settings.tbank_receipt_taxation,
+            "Items": lines,
+            **_receipt_contact(email, phone),
+        }
+        if ffd != "1.2":
+            return receipt
+        receipt["FfdVersion"] = ffd
+        if customer_inn:
+            if not re.fullmatch(r"(?:[0-9]{10}|[0-9]{12})", customer_inn) or not customer_name:
+                raise TBankInitNotSent("Проверьте реквизиты покупателя для чека")
+            receipt.update(Customer=customer_name, CustomerInn=customer_inn)
+        return receipt
 
     async def _post(self, method: str, fields: dict) -> dict:
         body = {"TerminalKey": self.settings.tbank_terminal_key, **fields}
@@ -199,24 +303,35 @@ class TBankClient:
         except (OSError, httpx.HTTPError):
             raise TBankError("Не удалось связаться с Т-Банком") from None
         result = _read_json(response.content)
-        # Т-Банк: 204/205 — запрос отклонён при проверке учетных данных терминала.
+        # 204/205 — ошибка аутентификации; 308/309/310/329/334 — входные данные чека.
+        # Сбой самой кассы (311/312) оставляет исход неизвестным.
         # https://developer.tbank.ru/eacq/intro/errors/error-codes
+        code = str(result.get("ErrorCode"))
+        receipt_rejected = self.is_live and (
+            code == "309" or ("Receipt" in fields and code in {"308", "310", "329", "334"})
+        )
         if (
             method == "Init"
             and result.get("Success") is False
-            and str(result.get("ErrorCode")) in {"204", "205"}
+            and (code in {"204", "205"} or receipt_rejected)
             and result.get("TerminalKey", self.terminal_key) == self.terminal_key
             and result.get("OrderId", fields["OrderId"]) == fields["OrderId"]
+            and (
+                "Amount" not in result
+                or (type(result["Amount"]) is int and result["Amount"] == fields["Amount"])
+            )
             and not any(k in result for k in ("PaymentId", "PaymentURL", "Status"))
         ):
-            raise TBankInitNotSent("Т-Банк отклонил авторизацию запроса Init")
+            raise TBankInitNotSent("Т-Банк отклонил запрос Init")
         if result.get("Success") is not True or str(result.get("ErrorCode")) != "0":
             raise TBankError("Банк не подтвердил выполнение запроса")
         if result.get("TerminalKey") != self.settings.tbank_terminal_key:
             raise _invalid()
         return result
 
-    async def init(self, order_id: str, amount: int, *, shop_order_id: int) -> BankPayment:
+    async def init(
+        self, order_id: str, amount: int, *, shop_order_id: int, receipt: dict | None = None
+    ) -> BankPayment:
         if (
             type(amount) is not int
             or not 0 < amount <= 2**63 - 1
@@ -235,6 +350,12 @@ class TBankClient:
         }
         if self.settings.tbank_notification_url:
             fields["NotificationURL"] = self.settings.tbank_notification_url
+        if self.is_live and self.settings.tbank_receipt_mode == "tbank":
+            if not receipt or sum(line["Amount"] for line in receipt["Items"]) != amount:
+                raise TBankInitNotSent("Для оплаты требуется чек на всю сумму заказа")
+            fields["Receipt"] = receipt
+        elif receipt is not None:
+            raise TBankInitNotSent("Чек не соответствует настройкам терминала")
         result = await self._post("Init", fields)
         if (
             result.get("OrderId") != order_id
@@ -252,7 +373,9 @@ class TBankClient:
     async def get_state(self, payment_id: str) -> BankPayment:
         payment_id = _payment_id(payment_id)
         result = await self._post("GetState", {"PaymentId": payment_id})
-        payment = _payment(result, _order_id(result.get("OrderId")), self.terminal_key)
+        payment = _payment(
+            result, _order_id(result.get("OrderId")), self.terminal_key, live=self.is_live
+        )
         if payment.payment_id != payment_id:
             raise _invalid()
         return payment
@@ -278,5 +401,5 @@ class TBankClient:
             # В схеме CheckOrder поле строковое, в примере — булево.
             if fields.get("Success") in ("true", "false"):
                 fields = {**fields, "Success": fields["Success"] == "true"}
-            payments.append(_payment(fields, order_id, self.terminal_key))
+            payments.append(_payment(fields, order_id, self.terminal_key, live=self.is_live))
         return payments

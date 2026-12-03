@@ -3,7 +3,8 @@ from decimal import Decimal
 from fastapi import HTTPException
 from sqlalchemy import select
 
-from app.models import Customer, Order, Payment
+from app.models import Customer, LivePaymentAttempt, Order, Payment
+from app.services import tbank_accounting
 from crm.common import audit, integer, money, text
 from crm.models import CashAccount, CashEntry
 
@@ -31,6 +32,22 @@ def balance(account, delta):
     account.balance += delta
 
 
+async def guard_settlement(session, customer_id, order_id, *, payment_increase, new_income=False):
+    await tbank_accounting.lock_customer(session, customer_id)
+    conflict = await tbank_accounting.manual_conflict(
+        session, customer_id, order_id, new_income=new_income, payment_increase=payment_increase
+    )
+    if conflict:
+        raise HTTPException(409, conflict)
+
+
+async def guard_charge_reduction(session, customer_id, amount):
+    if amount > 0 and await tbank_accounting.exceeds_available_debt(
+        session, customer_id, None, amount, only_if_reserved=True
+    ):
+        raise HTTPException(409, "Часть долга клиента уже зарезервирована для оплаты Т-Банком")
+
+
 async def record(session, user, data, customer_id=None):
     kind = text(data, "kind", 20) or "income"
     if kind not in ("income", "expense", "transfer"):
@@ -49,6 +66,14 @@ async def record(session, user, data, customer_id=None):
     if party_id and not await session.get(Customer, party_id):
         raise HTTPException(404, "Контрагент не найден")
     order_id = integer(data["order_id"]) if data.get("order_id") else None
+    if settlement or (order_id and kind == "income" and party_id):
+        await guard_settlement(
+            session,
+            party_id,
+            order_id,
+            new_income=kind == "income",
+            payment_increase=amount if settlement and kind == "income" else 0,
+        )
     if order_id:
         order = await session.scalar(select(Order).where(Order.id == order_id).with_for_update())
         if (
@@ -67,7 +92,7 @@ async def record(session, user, data, customer_id=None):
     payment = None
     # Взаиморасчёты меняют только клиентские поступления/возвраты, не закупки у поставщика.
     if settlement:
-        if reference.startswith("reversal:"):
+        if reference.startswith(("reversal:", "Т-Банк:")):
             raise HTTPException(422, "Этот префикс документа зарезервирован")
         payment = Payment(
             customer_id=party_id,
@@ -105,6 +130,22 @@ async def reverse(session, user, entry_id, reason):
     )
     if not entry:
         raise HTTPException(404, "Операция не найдена")
+    if entry.payment_id and await session.scalar(
+        select(LivePaymentAttempt.id).where(
+            LivePaymentAttempt.booked_payment_id == entry.payment_id
+        )
+    ):
+        raise HTTPException(
+            409,
+            "Подтверждённую банком оплату нельзя сторнировать. Оформите возврат отдельной операцией",
+        )
+    if entry.payment_id or (entry.order_id and entry.customer_id):
+        await guard_settlement(
+            session,
+            entry.customer_id,
+            entry.order_id,
+            payment_increase=entry.amount if entry.payment_id and entry.kind == "expense" else 0,
+        )
     if entry.reversal_of or await session.scalar(
         select(CashEntry.id).where(CashEntry.reversal_of == entry.id)
     ):
@@ -163,6 +204,7 @@ async def reverse_payment(session, user, payment_id, reason):
     old = await session.scalar(select(Payment).where(Payment.id == payment_id).with_for_update())
     if not old:
         raise HTTPException(404, "Оплата не найдена")
+    await guard_settlement(session, old.customer_id, None, payment_increase=-old.amount)
     if old.reversal_of or await session.scalar(
         select(Payment.id).where(Payment.reversal_of == old.id)
     ):

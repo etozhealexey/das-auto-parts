@@ -6,8 +6,10 @@ from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
 
-from app.models import Order, ReturnLine, ReturnRequest
+from app.models import LivePaymentAttempt, Order, ReturnLine, ReturnRequest
+from app.services import tbank_accounting
 from crm.common import audit, check_version, document_quantities, rounded, text
+from crm.finance import guard_charge_reduction
 from crm.inventory import document, move_stock
 from crm.models import OrderLineMeta, ReturnCredit, StockDocument, StockMovement
 
@@ -32,7 +34,13 @@ async def locked_return(session, return_id):
     )
     if request is None:
         raise HTTPException(404, "Заявка не найдена")
-    order = await session.get(Order, request.order_id)
+    await tbank_accounting.lock_customer(session, request.customer_id)
+    order = await session.scalar(
+        select(Order).where(Order.id == request.order_id).with_for_update()
+    )
+    pending = tbank_accounting.pending_attempts().where(LivePaymentAttempt.order_id == order.id)
+    if await session.scalar(pending.limit(1)):
+        raise HTTPException(409, "Сначала уточните результат открытой оплаты Т-Банка")
     if request.status != "approved" or order.status not in ("done", "shipped"):
         raise HTTPException(409, "Для проведения нужна согласованная заявка на отгруженный заказ")
     return request
@@ -78,6 +86,9 @@ async def receive(session, user, return_id, data):
     for credit in credits:
         accepted[credit.return_line_id] += credit.qty
     received = document_quantities(request.lines, data)
+    await guard_charge_reduction(
+        session, request.customer_id, sum(line.item.price * qty for line, qty in received)
+    )
     movements = []
     for line, qty in received:
         if qty + accepted[line.id] > line.qty:

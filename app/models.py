@@ -217,14 +217,8 @@ class TelegramOrderNotification(Base):
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
-class PaymentAttempt(Base):
-    """Попытка DEMO-оплаты одного заказа. Статус присваивает банк."""
-
-    __tablename__ = "tbank_demo_attempts"
-    __table_args__ = (
-        UniqueConstraint("terminal_digest", "payment_id", name="uq_tbank_demo_terminal_payment"),
-        CheckConstraint("amount > 0", name="ck_tbank_demo_amount"),
-    )
+class AcquiringAttempt:
+    """Снимок запроса Init и проверенные сведения банка."""
 
     id: Mapped[int] = mapped_column(primary_key=True)
     order_id: Mapped[int] = mapped_column(ForeignKey("orders.id", ondelete="CASCADE"), index=True)
@@ -236,6 +230,30 @@ class PaymentAttempt(Base):
     status: Mapped[str | None] = mapped_column(String(24))
     payment_url: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class PaymentAttempt(AcquiringAttempt, Base):
+    """Попытка DEMO-оплаты одного заказа. Статус присваивает банк."""
+
+    __tablename__ = "tbank_demo_attempts"
+    __table_args__ = (
+        UniqueConstraint("terminal_digest", "payment_id", name="uq_tbank_demo_terminal_payment"),
+        CheckConstraint("amount > 0", name="ck_tbank_demo_amount"),
+    )
+
+
+class LivePaymentAttempt(AcquiringAttempt, Base):
+    """Попытка рабочего терминала и атомарно проведённая оплата."""
+
+    __tablename__ = "tbank_live_attempts"
+    __table_args__ = (
+        UniqueConstraint("terminal_digest", "payment_id", name="uq_tbank_live_terminal_payment"),
+        CheckConstraint("amount > 0", name="ck_tbank_live_amount"),
+    )
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), index=True)
+    receipt_method: Mapped[str | None] = mapped_column(String(20))
+    receipt_consent_text: Mapped[str | None] = mapped_column(Text)
+    booked_payment_id: Mapped[int | None] = mapped_column(ForeignKey("payments.id"), unique=True)
 
 
 class OrderItem(Base):
@@ -471,14 +489,14 @@ class EstimateLine(Base):
 
 
 class Payment(Base):
-    """Подтверждённое менеджером поступление; отрицательная запись сторнирует ошибку."""
+    """Клиентский платёж. У автоматической банковской проводки manager_id пуст."""
 
     __tablename__ = "payments"
     __table_args__ = (UniqueConstraint("customer_id", "reference", name="uq_payment_reference"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id"), index=True)
-    manager_id: Mapped[int] = mapped_column(ForeignKey("customers.id"))
+    manager_id: Mapped[int | None] = mapped_column(ForeignKey("customers.id"))
     amount: Mapped[float] = mapped_column(Numeric(12, 2))
     reference: Mapped[str] = mapped_column(String(150))
     comment: Mapped[str | None] = mapped_column(String(500))

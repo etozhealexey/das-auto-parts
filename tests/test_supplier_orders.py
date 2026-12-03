@@ -144,8 +144,11 @@ def db():
             await session.commit()
             return order.id
 
-    order_id = asyncio.run(prepare())
-    return factory, order_id
+    try:
+        order_id = asyncio.run(prepare())
+        yield factory, order_id
+    finally:
+        asyncio.run(engine.dispose())
 
 
 def run(coro):

@@ -8,6 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.config import get_settings
 from app.db import get_session
 from app.deps import get_current_customer, login_redirect
 from app.models import Customer, Estimate, NewsItem, Order, Promo, Vehicle
@@ -140,7 +141,9 @@ async def order_detail(
     )
     if order is None:
         raise HTTPException(status_code=404, detail="Заказ не найден")
-    payment = await payment_view(session, order_id) if order.tbank_demo else None
+    payment = None
+    if order.tbank_demo or get_settings().tbank_live_enabled:
+        payment = await payment_view(session, order_id, live=not order.tbank_demo)
     return render(
         request, "order_detail.html", active="orders", customer=customer, order=order,
         created=created, delivery_range=delivery_range, payment=payment,

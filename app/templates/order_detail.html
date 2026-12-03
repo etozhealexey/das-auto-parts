@@ -30,19 +30,34 @@
       <div class="summary-row"><span>Контакт</span><b>{{ order.contact_name }}, {{ order.phone }}</b></div>
       {% if order.comment %}<div class="summary-row"><span>Комментарий</span><b>{{ order.comment }}</b></div>{% endif %}
       <div class="summary-row total"><span>Итого</span><b>{{ order.total|money }}</b></div>
-      {% if order.tbank_demo %}
-      <h3 class="form-title">Тестовая оплата через Т-Банк</h3>
+      {% if payment %}
+      <h3 class="form-title">{{ 'Тестовая оплата через Т-Банк' if order.tbank_demo else 'Оплата картой' }}</h3>
       <p aria-live="polite">{{ payment.label }}</p>
-      {% if settings.tbank_demo_enabled %}
+      {% if settings.tbank_demo_enabled or (not order.tbank_demo and settings.tbank_live_enabled) %}
         {% if request.query_params.get('payment_issue') == 'start' %}
         <p class="field-error" role="alert">Заказ сохранён. Открыть платёжную форму не удалось. {% if payment.can_start %}Попробуйте перейти к оплате ещё раз.{% elif payment.can_refresh %}Проверьте статус в банке.{% endif %}</p>
+        {% elif request.query_params.get('payment_issue') == 'choice' %}
+        <p class="field-error" role="alert">Условия оплаты изменились. Проверьте текущий способ выдачи чека перед переходом в банк.</p>
         {% elif request.query_params.get('payment_issue') == 'refresh' %}
         <p class="field-error" role="alert">Получить статус из банка не удалось. Повторите проверку позже.</p>
         {% endif %}
-        {% if payment.can_start %}
+        {% if payment.can_start and not order.tbank_demo and not settings.tbank_accept_new_payments %}
+        <p class="muted">Приём новых платежей временно приостановлен.</p>
+        {% elif payment.can_start %}
         <form method="post" action="/orders/{{ order.id }}/payments/tbank/start">
           <input type="hidden" name="csrf" value="{{ csrf }}">
+          {% if payment.receipt_offer %}
+          <p>{{ payment.receipt_offer.text }}</p>
+          <button type="submit" name="receipt_choice" value="{{ payment.receipt_offer.single }}" class="btn">Оплатить с одним чеком</button>
+          <p>Можно получить чек предоплаты при оплате и чек зачёта предоплаты при передаче товара.</p>
+          <button type="submit" name="receipt_choice" value="{{ payment.receipt_offer.standard }}" class="btn ghost">Оплатить с чеком предоплаты</button>
+          {% elif payment.resume_action %}
+          {% if payment.receipt_method == 'full_prepayment' %}<p>Для этой оплаты выбран чек предоплаты. Второй чек оформляется при передаче товара.</p>
+          {% elif payment.receipt_method == 'full_payment' %}<p>Для этой оплаты выбран один чек с признаком «полный расчёт».</p>{% endif %}
+          <button type="submit" name="receipt_choice" value="{{ payment.resume_action }}" class="btn">{{ payment.action_label }}</button>
+          {% else %}
           <button type="submit" class="btn">{{ payment.action_label }}</button>
+          {% endif %}
         </form>
         {% endif %}
         {% if payment.can_refresh %}
@@ -54,7 +69,8 @@
       {% else %}
         <p class="muted">Тестовая оплата отключена.</p>
       {% endif %}
-      {% else %}
+      {% endif %}
+      {% if not order.tbank_demo %}
       <a class="btn ghost small" href="/orders/{{ order.id }}/return" data-return-open>Оформить возврат</a>
       <a class="link" href="/returns">Мои заявки на возврат</a>
       {% endif %}

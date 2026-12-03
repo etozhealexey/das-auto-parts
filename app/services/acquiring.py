@@ -1,8 +1,8 @@
-"""Тестовый эквайринг. Единственные денежные величины здесь — копейки DEMO-попытки."""
+"""Оплаты Т-Банка. Режим терминала определяет таблицу, заказ и правила учёта."""
 
 import hashlib
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from uuid import uuid4
 
@@ -10,7 +10,16 @@ from sqlalchemy import case, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Order, PaymentAttempt
+from app.config import get_settings, receipt_allows_status
+from app.models import (
+    AcquiringAttempt,
+    Customer,
+    LivePaymentAttempt,
+    Order,
+    OrderItem,
+    PaymentAttempt,
+)
+from app.services import tbank_accounting as accounting
 from app.services.tbank import BankPayment, TBankClient, TBankInitNotSent, validate_payment_url
 
 
@@ -18,10 +27,14 @@ class AcquiringError(Exception):
     """Попытка недоступна или данные банка расходятся с сохранённым заказом."""
 
 
+class ReceiptChoiceChanged(AcquiringError):
+    """Форма устарела или указанный выбор недоступен для этой попытки."""
+
+
 # Уведомления приходят повторно и в произвольном порядке. Завершённая оплата
 # имеет приоритет перед сообщениями о 3DS, отказе и ранее открытой форме.
 _RESUMABLE = {"NEW", "FORM_SHOWED"}
-_DECLINED = {"AUTH_FAIL", "REJECTED", "CANCELED", "ATTEMPTS_EXPIRED", "DEADLINE_EXPIRED"}
+_DECLINED = accounting.DECLINED
 _PROCESSING = {"PREAUTHORIZING", "AUTHORIZING", "3DS_CHECKING", "3DS_CHECKED", "PAY_CHECKING"}
 _REVERSING = {"REVERSING", "PARTIAL_REVERSED", "REVERSED"}
 _REFUNDING = {"ASYNC_REFUNDING", "REFUNDING", "PARTIAL_REFUNDED", "REFUNDED"}
@@ -45,21 +58,75 @@ _RANK = {status: index for index, stage in enumerate(_STAGES) for status in stag
 
 
 @dataclass(frozen=True)
+class ReceiptOffer:
+    single: str
+    standard: str
+    text = (
+        "Нажимая «Оплатить с одним чеком», я соглашаюсь получить при 100% онлайн-оплате "
+        "один электронный кассовый чек с признаком «полный расчёт». "
+        "При передаче товара второй чек не выдаётся."
+    )
+
+
+@dataclass(frozen=True)
 class PaymentView:
     label: str
     can_start: bool
     can_refresh: bool
     action_label: str = ""
+    needs_refund_review: bool = False
+    receipt_offer: ReceiptOffer | None = None
+    resume_action: str = ""
+    receipt_method: str | None = None
 
 
-def _can_retry(attempt: PaymentAttempt) -> bool:
+def _can_retry(attempt: AcquiringAttempt) -> bool:
     return attempt.init_not_created or attempt.status in _DECLINED
 
 
-def _view(order: Order, attempt: PaymentAttempt | None) -> PaymentView:
-    can_pay = order.tbank_demo and order.status == "new"
+def _receipt_offer(order, attempt, settings) -> ReceiptOffer | None:
+    if (
+        order.tbank_demo
+        or not settings.tbank_live_enabled
+        or settings.tbank_receipt_mode != "tbank"
+        or settings.tbank_receipt_payment_method != "full_payment_on_consent"
+        or (attempt and not _can_retry(attempt))
+    ):
+        return None
+    # Связываем показанный выбор с заказом, редакцией текста и состоянием попыток.
+    scope = f"{order.id}/{attempt.id if attempt else 0}"
+    return ReceiptOffer(f"single-v1/{scope}", f"prepayment/{scope}")
+
+
+def _resume_action(attempt) -> str:
+    return f"resume/{attempt.id}"
+
+
+def _validate_receipt_choice(choice, order, previous, settings) -> bool:
+    """Возвращает True только для явного согласия из актуальной формы."""
+    active = previous is not None and not _can_retry(previous)
+    if choice is None:
+        # Старые страницы не содержали согласия на один чек до выдачи.
+        if active and isinstance(previous, LivePaymentAttempt) and previous.receipt_consent_text:
+            raise ReceiptChoiceChanged()
+        return False
+    if isinstance(previous, LivePaymentAttempt) and active and choice == _resume_action(previous):
+        return False
+    offer = _receipt_offer(order, previous, settings)
+    if offer and choice in (offer.single, offer.standard):
+        return choice == offer.single
+    raise ReceiptChoiceChanged()
+
+
+def _view(order: Order, attempt: AcquiringAttempt | None, reason: str | None = None) -> PaymentView:
+    live = not order.tbank_demo
+    stale_amount = (
+        live and attempt is not None and Decimal(str(order.total)) * 100 != attempt.amount
+    )
+    can_pay = not stale_amount and reason is None and (live or order.status == "new")
+    start = "Оплатить" if live else "Перейти к тестовой оплате"
     if attempt is None:
-        return PaymentView("Оплата ещё не начата", can_pay, False, "Перейти к тестовой оплате")
+        return PaymentView(reason or "Оплата ещё не начата", can_pay, False, start)
     status = attempt.status
     can_start = can_pay and (
         _can_retry(attempt) or (status in _RESUMABLE and bool(attempt.payment_url))
@@ -71,7 +138,7 @@ def _view(order: Order, attempt: PaymentAttempt | None) -> PaymentView:
     elif status in _DECLINED:
         label = "Платёж не выполнен"
     elif status == "CONFIRMED":
-        label = "Тестовая оплата подтверждена"
+        label = "Оплата подтверждена" if live else "Тестовая оплата подтверждена"
     elif status in _REFUNDING:
         label = {
             "REFUNDING": "Банк оформляет возврат",
@@ -90,27 +157,68 @@ def _view(order: Order, attempt: PaymentAttempt | None) -> PaymentView:
     else:
         label = "Банк обрабатывает платёж"
     action = "Повторить тестовую оплату" if _can_retry(attempt) else "Продолжить тестовую оплату"
-    return PaymentView(label, can_start, not attempt.init_not_created, action if can_start else "")
+    if live:
+        action = "Повторить оплату" if _can_retry(attempt) else "Продолжить оплату"
+        if status in accounting.REFUNDED | accounting.REVERSED:
+            label += ". Требуется сверка с менеджером"
+        elif reason and (_can_retry(attempt) or status in _RESUMABLE):
+            label = reason
+    if stale_amount:
+        label += ". Сумма заказа изменилась, требуется сверка с менеджером"
+    return PaymentView(
+        label,
+        can_start,
+        not attempt.init_not_created,
+        action if can_start else "",
+        needs_refund_review=live and status in accounting.REFUNDED,
+        resume_action=_resume_action(attempt) if live and not _can_retry(attempt) else "",
+        receipt_method=attempt.receipt_method if live else None,
+    )
 
 
-async def _current_attempt(session: AsyncSession, order_id: int) -> PaymentAttempt | None:
+def _model(client):
+    return LivePaymentAttempt if getattr(client, "is_live", False) else PaymentAttempt
+
+
+async def _current_attempt(session: AsyncSession, order_id: int, model) -> AcquiringAttempt | None:
     # Даже запоздалое подтверждение прежней попытки должно остановить новую оплату.
     return await session.scalar(
-        select(PaymentAttempt)
-        .where(PaymentAttempt.order_id == order_id)
-        .order_by(
-            case((PaymentAttempt.status.in_(_SETTLED), 1), else_=0).desc(), PaymentAttempt.id.desc()
-        )
+        select(model)
+        .where(model.order_id == order_id)
+        .order_by(case((model.status.in_(_SETTLED), 1), else_=0).desc(), model.id.desc())
         .limit(1)
         .execution_options(populate_existing=True)
     )
 
 
-async def payment_view(session: AsyncSession, order_id: int) -> PaymentView:
+async def _live_reason(session, order, settings, previous):
+    if previous and not _can_retry(previous):
+        # Открытая форма уже содержит прежний чек. Согласованный полный расчёт
+        # остаётся действительным и после смены режима или передачи товара.
+        allowed = previous.receipt_consent_text is not None or receipt_allows_status(
+            previous.receipt_method, order.status
+        )
+    else:
+        allowed = settings.tbank_can_issue_receipt(order.status)
+    if not allowed:
+        return "Для текущего статуса заказа требуется другой способ расчёта. Свяжитесь с менеджером"
+    return await accounting.unavailable_reason(session, order)
+
+
+async def payment_view(session: AsyncSession, order_id: int, *, live: bool = False) -> PaymentView:
     order = await session.get(Order, order_id)
-    if not order or not order.tbank_demo:
-        return PaymentView("Тестовая оплата недоступна", False, False)
-    return _view(order, await _current_attempt(session, order.id))
+    if not order or order.tbank_demo == live:
+        return PaymentView("Оплата недоступна", False, False)
+    model = LivePaymentAttempt if live else PaymentAttempt
+    attempt = await _current_attempt(session, order_id, model)
+    settings = get_settings()
+    reason = None
+    if live and (not attempt or _can_retry(attempt) or attempt.status in _RESUMABLE):
+        reason = await _live_reason(session, order, settings, attempt)
+    view = _view(order, attempt, reason)
+    if live and view.can_start:
+        return replace(view, receipt_offer=_receipt_offer(order, attempt, settings))
+    return view
 
 
 def _amount(order: Order) -> int:
@@ -124,18 +232,28 @@ def _digest(terminal_key: str) -> str:
     return hashlib.sha256(terminal_key.encode()).hexdigest()
 
 
-def _check_order(order: Order, attempt: PaymentAttempt, terminal_key: str | None) -> None:
-    if _amount(order) != attempt.amount or (
+def _check_order(
+    order: Order, attempt: AcquiringAttempt, terminal_key: str | None, *, at_start=False
+) -> None:
+    if ((order.tbank_demo or at_start) and _amount(order) != attempt.amount) or (
         terminal_key is not None and attempt.terminal_digest != _digest(terminal_key)
     ):
         raise AcquiringError("Сумма заказа или терминал отличаются от сохранённых")
 
 
-def _check_payment(attempt: PaymentAttempt, payment: BankPayment) -> None:
+def _matches_amount(attempt, payment):
+    # Для уведомления о возврате банк может передать сумму операции.
+    # По ней нельзя вывести суммарный возврат по цепочке частичных операций.
+    if isinstance(attempt, LivePaymentAttempt) and payment.status in _REFUNDING | _REVERSING:
+        return 0 <= payment.amount <= attempt.amount
+    return payment.amount == attempt.amount
+
+
+def _check_payment(attempt: AcquiringAttempt, payment: BankPayment) -> None:
     if (
         payment.order_id != attempt.bank_order_id
         or (attempt.payment_id is not None and payment.payment_id != attempt.payment_id)
-        or payment.amount != attempt.amount
+        or not _matches_amount(attempt, payment)
         or _digest(payment.terminal_key) != attempt.terminal_digest
         or payment.status not in _RANK
         or (not payment.success and payment.status not in _DECLINED)
@@ -144,23 +262,28 @@ def _check_payment(attempt: PaymentAttempt, payment: BankPayment) -> None:
 
 
 @asynccontextmanager
-async def _locked_order(session: AsyncSession, order_id: int):
+async def _locked_order(session: AsyncSession, order_id: int, model):
     try:
         # UPDATE сериализует все записи одного заказа и в PostgreSQL, и в SQLite.
         # Блокировка отпускается до любого обращения к банку.
+        live = model is LivePaymentAttempt
+        if live:
+            await accounting.lock_order_customer(session, order_id)
         order = await session.scalar(
             update(Order)
-            .where(Order.id == order_id, Order.tbank_demo.is_(True))
-            .values(tbank_demo=True)
+            .where(Order.id == order_id, Order.tbank_demo.is_(not live))
+            .values(tbank_demo=not live)
             .returning(Order)
             .execution_options(populate_existing=True)
         )
         if order is None:
-            raise AcquiringError("Тестовый заказ не найден")
+            raise AcquiringError("Заказ не найден")
         yield order
         await session.commit()
     except IntegrityError:
         await session.rollback()
+        if model is LivePaymentAttempt:
+            raise
         raise AcquiringError("Идентификатор платежа уже связан с другой попыткой") from None
     except BaseException:
         await session.rollback()
@@ -172,15 +295,14 @@ async def _record(
     order_id: int,
     bank_order_id: str,
     payment: BankPayment,
+    model,
     *,
     init_url: str | None = None,
 ) -> str | None:
-    async with _locked_order(session, order_id) as order:
+    async with _locked_order(session, order_id, model) as order:
         attempt = await session.scalar(
-            select(PaymentAttempt)
-            .where(
-                PaymentAttempt.order_id == order_id, PaymentAttempt.bank_order_id == bank_order_id
-            )
+            select(model)
+            .where(model.order_id == order_id, model.bank_order_id == bank_order_id)
             .execution_options(populate_existing=True)
         )
         if not attempt:
@@ -189,6 +311,8 @@ async def _record(
         _check_payment(attempt, payment)
         attempt.init_not_created = False
         attempt.payment_id = payment.payment_id
+        if model is LivePaymentAttempt and payment.status == "CONFIRMED":
+            await accounting.book_confirmed(session, order, attempt)
         if _RANK[payment.status] >= _RANK.get(attempt.status, -1):
             attempt.status = payment.status
         if attempt.status not in _RESUMABLE:
@@ -196,59 +320,105 @@ async def _record(
         elif init_url:
             attempt.payment_url = validate_payment_url(init_url)
         if init_url and attempt.payment_url and _view(order, attempt).can_start:
-            current = await _current_attempt(session, order.id)
+            current = await _current_attempt(session, order.id, model)
             if current.id == attempt.id:
+                if model is LivePaymentAttempt and (
+                    _amount(order) != attempt.amount
+                    or await accounting.unavailable_reason(session, order)
+                ):
+                    return None
                 return attempt.payment_url
     return None
 
 
-async def start_payment(session: AsyncSession, order: Order, client: TBankClient) -> str | None:
+async def start_payment(
+    session: AsyncSession, order: Order, client: TBankClient, *, receipt_choice: str | None = None
+) -> str | None:
     order_id = order.id
-    async with _locked_order(session, order_id) as locked:
-        if locked.status != "new":
+    model = _model(client)
+    receipt_args = {}
+    attempt_args = {}
+    async with _locked_order(session, order_id, model) as locked:
+        if locked.tbank_demo and locked.status != "new":
             raise AcquiringError("Заказ закрыт для оплаты")
         amount = _amount(locked)
-        previous = await _current_attempt(session, order_id)
+        previous = await _current_attempt(session, order_id, model)
+        if model is LivePaymentAttempt and previous and previous.status in _SETTLED:
+            return None
+        settings = getattr(client, "settings", get_settings())
+        single_receipt = _validate_receipt_choice(receipt_choice, locked, previous, settings)
+        if model is LivePaymentAttempt:
+            reason = await _live_reason(session, locked, settings, previous)
+            if reason:
+                raise AcquiringError(reason)
         if previous:
             # Однозначно не созданный платёж разрешает исправить и ошибочный TerminalKey.
             _check_order(
-                locked, previous, None if previous.init_not_created else client.terminal_key
+                locked,
+                previous,
+                None if previous.init_not_created else client.terminal_key,
+                at_start=True,
             )
             if not _can_retry(previous):
                 if previous.status in _RESUMABLE and previous.payment_url:
                     return validate_payment_url(previous.payment_url)
                 return None
+        if model is LivePaymentAttempt:
+            customer = await session.get(Customer, locked.customer_id)
+            items = (
+                await session.scalars(
+                    select(OrderItem).where(OrderItem.order_id == locked.id).order_by(OrderItem.id)
+                )
+            ).all()
+            receipt = client.prepare_receipt(
+                items=items,
+                email=customer.email,
+                phone=locked.phone or customer.phone,
+                amount=amount,
+                customer_name=customer.name,
+                customer_inn=customer.inn,
+                single_receipt=single_receipt,
+            )
+            receipt_args["receipt"] = receipt
+            if receipt:
+                attempt_args["receipt_method"] = receipt["Items"][0]["PaymentMethod"]
+                if single_receipt:
+                    attempt_args["receipt_consent_text"] = ReceiptOffer.text
         bank_order_id = uuid4().hex
         session.add(
-            PaymentAttempt(
+            model(
                 order_id=order_id,
                 bank_order_id=bank_order_id,
                 amount=amount,
                 terminal_digest=_digest(client.terminal_key),
+                **attempt_args,
             )
         )
     # При таймауте ранее зафиксированный OrderId остаётся доступен для CheckOrder.
     try:
-        payment = await client.init(bank_order_id, amount, shop_order_id=order_id)
+        payment = await client.init(bank_order_id, amount, shop_order_id=order_id, **receipt_args)
     except TBankInitNotSent:
         # Ошибка до HTTP или однозначный отказ Init. Не затираем уже пришедшее уведомление.
-        async with _locked_order(session, order_id):
+        async with _locked_order(session, order_id, model):
             await session.execute(
-                update(PaymentAttempt)
+                update(model)
                 .where(
-                    PaymentAttempt.bank_order_id == bank_order_id,
-                    PaymentAttempt.payment_id.is_(None),
+                    model.bank_order_id == bank_order_id,
+                    model.payment_id.is_(None),
                 )
                 .values(init_not_created=True)
             )
         raise
-    return await _record(session, order_id, bank_order_id, payment, init_url=payment.payment_url)
+    return await _record(
+        session, order_id, bank_order_id, payment, model, init_url=payment.payment_url
+    )
 
 
 async def refresh_payment(session: AsyncSession, order: Order, client: TBankClient) -> None:
-    async with _locked_order(session, order.id) as locked:
+    model = _model(client)
+    async with _locked_order(session, order.id, model) as locked:
         order_id = locked.id
-        attempt = await _current_attempt(session, order_id)
+        attempt = await _current_attempt(session, order_id, model)
         if not attempt or attempt.init_not_created:
             return
         _check_order(locked, attempt, client.terminal_key)
@@ -262,16 +432,17 @@ async def refresh_payment(session: AsyncSession, order: Order, client: TBankClie
         if len(payments) != 1:
             raise AcquiringError("Банк вернул несколько платежей для одной попытки")
         payment = payments[0]
-    await _record(session, order_id, bank_order_id, payment)
+    await _record(session, order_id, bank_order_id, payment, model)
 
 
 async def apply_notification(
     session: AsyncSession, payment: BankPayment, client: TBankClient
 ) -> None:
     """Принимает уже проверенное Token-уведомление. Владельца определяем по банковскому OrderId."""
+    model = _model(client)
     attempt = await session.scalar(
-        select(PaymentAttempt)
-        .where(PaymentAttempt.bank_order_id == payment.order_id)
+        select(model)
+        .where(model.bank_order_id == payment.order_id)
         .execution_options(populate_existing=True)
     )
     if not attempt:
@@ -284,5 +455,5 @@ async def apply_notification(
         state = await client.get_state(payment.payment_id)
         if state.payment_id != payment.payment_id:
             raise AcquiringError("Банк вернул другой идентификатор платежа")
-        await _record(session, order_id, payment.order_id, state)
-    await _record(session, order_id, payment.order_id, payment)
+        await _record(session, order_id, payment.order_id, state, model)
+    await _record(session, order_id, payment.order_id, payment, model)

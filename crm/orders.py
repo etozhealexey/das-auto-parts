@@ -7,8 +7,10 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
-from app.models import Customer, Order, OrderItem, ReturnRequest
+from app.models import Customer, LivePaymentAttempt, Order, OrderItem, ReturnRequest
+from app.services import tbank_accounting
 from crm.common import STATUS, audit, check_version, integer, money, rounded, text, timestamp
+from crm.finance import guard_charge_reduction
 from crm.inventory import document, move_stock
 from crm.models import OrderLineMeta, OrderMeta, Product
 
@@ -18,6 +20,8 @@ def code_key(value):
 
 
 async def get_order(session, order_id, lock=False):
+    if lock:
+        await tbank_accounting.lock_order_customer(session, order_id)
     query = (
         select(Order)
         .where(Order.id == order_id)
@@ -126,6 +130,8 @@ async def recalculate(session, order, meta):
         total += line.price * line.qty
     if total > Decimal("9999999999.99"):
         raise HTTPException(422, "Сумма заказа превышает допустимую")
+    if order.status not in {"draft", "cancelled"}:
+        await guard_charge_reduction(session, order.customer_id, order.total - total)
     order.total = total
 
 
@@ -173,6 +179,14 @@ async def save_order(session, user, order, meta, data):
         raise HTTPException(409, "Отгруженный заказ фиксирован. Оформите возврат или корректировку")
     if order.status == "cancelled" and status != "cancelled":
         raise HTTPException(409, "Отменённый заказ нельзя открыть повторно")
+    shipped = {"shipped", "done"}
+    handing_over = status in shipped and order.status not in shipped
+    if (status == "cancelled" and order.status != status) or handing_over:
+        pending = tbank_accounting.pending_attempts().where(LivePaymentAttempt.order_id == order.id)
+        if handing_over:
+            pending = pending.where(LivePaymentAttempt.receipt_method == "full_prepayment")
+        if await session.scalar(pending.limit(1)):
+            raise HTTPException(409, "Сначала уточните результат открытой оплаты Т-Банка")
     if meta.manual:
         require_items(status, len(order.items))
     start = timestamp(data.get("start"))
@@ -218,6 +232,8 @@ async def save_order(session, user, order, meta, data):
     if status in ("done", "shipped") and order.status not in ("done", "shipped"):
         meta.completed_at = datetime.now(UTC)
     old = order.status
+    if status == "cancelled" and old not in {"cancelled", "draft"}:
+        await guard_charge_reduction(session, order.customer_id, order.total)
     order.status = status
     order.comment = text(data, "comment", 2000)
     order.phone = text(data, "phone", 50)

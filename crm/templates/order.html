@@ -7,12 +7,24 @@
       <h1>{{ order.number }}</h1>
     </div>
     <div class="totals">
+      {% if card_payment %}<span>Оплата картой<strong>{{ card_payment.label }}</strong></span>{% endif %}
       <span>Сумма<strong>{{ order.total|money }}</strong></span>
       <span>
         {{ 'Долг клиента' if balance>=0 else 'Аванс клиента' }}
         <strong>{{ (balance if balance>=0 else -balance)|money }}</strong></span>
     </div>
   </div>
+  {% for receipt in booked_bank_receipts %}
+    <p class="panel">Платёж Т-Банка №{{ receipt.payment_id }}.
+      {{ 'Чек предоплаты.' if receipt.receipt_method == 'full_prepayment' else 'Чек полного расчёта.' }}
+      {% if receipt.status != 'CONFIRMED' %}Сверьте возврат или отмену по этому платежу с данными кассы.
+      {% elif receipt.receipt_method == 'full_prepayment' %}При передаче товара оформите чек зачёта предоплаты.
+      {% else %}Закрывающий чек при передаче товара не требуется.{% endif %}
+    </p>
+  {% endfor %}
+  {% if card_payment and card_payment.needs_refund_review %}
+    <p class="panel">Сверьте сумму и дату возврата с выпиской Т-Банка. Проверьте уже проведённые операции и отразите фактический возврат в СРМ.</p>
+  {% endif %}
   <form method="post" action="/crm/orders/{{ order.id }}" class="panel grid-form">
     {{ hidden() }}
     <input type="hidden" name="version" value="{{ meta.version if meta else 0 }}">

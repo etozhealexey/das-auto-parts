@@ -36,6 +36,14 @@ def _integration_url(value: str, *, origin: bool, allow_loopback: bool = False) 
     return public and url.scheme == "https" and port in (None, 443) and bool(url.path.strip("/"))
 
 
+def receipt_allows_status(method: str | None, order_status: str) -> bool:
+    if method in {"full_prepayment", "full_payment_on_consent"}:
+        return order_status in {"new", "confirmed"}
+    if method == "full_payment":
+        return order_status in {"shipped", "done"}
+    return method in {None, ""}
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env", env_file_encoding="utf-8", extra="ignore", hide_input_in_errors=True
@@ -69,11 +77,24 @@ class Settings(BaseSettings):
     telegram_public_origin: str = ""
 
     tbank_demo_enabled: bool = False
+    tbank_live_enabled: bool = False
+    tbank_accept_new_payments: bool = True
     tbank_terminal_key: str = Field(default="", repr=False)
     tbank_password: SecretStr = SecretStr("")
     tbank_public_origin: str = ""
     tbank_notification_url: str = ""
     tbank_ca_file: str = ""
+    tbank_receipt_mode: Literal["", "tbank", "external"] = ""
+    tbank_receipt_ffd: Literal["", "1.05", "1.2"] = ""
+    tbank_receipt_taxation: Literal[
+        "", "osn", "usn_income", "usn_income_outcome", "esn", "patent"
+    ] = ""
+    tbank_receipt_tax: Literal[
+        "", "none", "vat0", "vat5", "vat7", "vat10", "vat22", "vat105", "vat107", "vat110", "vat122"
+    ] = ""
+    tbank_receipt_payment_method: Literal[
+        "", "full_payment", "full_prepayment", "full_payment_on_consent"
+    ] = ""
 
     # Прайс-лист склада autoeuro (ZIP с CSV) для каталога по брендам и категориям.
     # Ссылка выдаётся в кабинете autoeuro → Настройки → Прайс-лист; пусто — импорт выключен
@@ -87,8 +108,17 @@ class Settings(BaseSettings):
     site_phone: str = "8-800-700-95-70"
     timezone: str = "Europe/Moscow"  # в каком поясе показывать даты и сроки
 
+    def tbank_can_issue_receipt(self, order_status: str) -> bool:
+        if not self.tbank_live_enabled or self.tbank_receipt_mode != "tbank":
+            return True
+        return receipt_allows_status(self.tbank_receipt_payment_method, order_status)
+
     @model_validator(mode="after")
-    def demo_acquiring_safety(self):
+    def acquiring_safety(self):
+        if self.app_env == "production" and "demo" in self.tbank_terminal_key.lower():
+            raise ValueError("Ключ DEMO-терминала запрещён в production")
+        if self.tbank_demo_enabled and self.tbank_live_enabled:
+            raise ValueError("Одновременно включены тестовый и боевой эквайринг")
         if self.tbank_demo_enabled:
             if self.app_env != "local" or self.supplier_orders_enabled:
                 raise ValueError(
@@ -107,6 +137,44 @@ class Settings(BaseSettings):
                 self.tbank_notification_url, origin=False
             ):
                 raise ValueError("TBANK_NOTIFICATION_URL должен вести на внешний HTTPS обработчик")
+        if self.tbank_live_enabled:
+            if self.app_env != "production":
+                raise ValueError("Боевой эквайринг требует APP_ENV=production")
+            if (
+                not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", self.tbank_terminal_key)
+                or not self.tbank_password.get_secret_value().strip()
+            ):
+                raise ValueError("Для боевого эквайринга нужны ключ рабочего терминала и пароль")
+            origin = self.tbank_public_origin.rstrip("/")
+            if not _integration_url(self.tbank_public_origin, origin=True):
+                raise ValueError("TBANK_PUBLIC_ORIGIN должен быть публичным HTTPS origin магазина")
+            host = urlsplit(origin).hostname
+            if not any(
+                host == allowed or (allowed.startswith("*.") and host.endswith(allowed[1:]))
+                for allowed in self.allowed_hosts
+            ):
+                raise ValueError("Хост TBANK_PUBLIC_ORIGIN должен входить в ALLOWED_HOSTS")
+            if (
+                self.tbank_notification_url != f"{origin}/payments/tbank/notification"
+                or not _integration_url(self.tbank_notification_url, origin=False)
+            ):
+                raise ValueError(
+                    "TBANK_NOTIFICATION_URL должен вести на обработчик магазина по HTTPS"
+                )
+            fiscal = (
+                self.tbank_receipt_ffd,
+                self.tbank_receipt_taxation,
+                self.tbank_receipt_tax,
+                self.tbank_receipt_payment_method,
+            )
+            if self.tbank_receipt_mode == "tbank" and not all(fiscal):
+                raise ValueError("Укажите ФФД, СНО, НДС и способ расчёта для каждого чека")
+            if self.tbank_receipt_mode == "external" and any(fiscal):
+                raise ValueError(
+                    "Параметры чеков банка применимы только для TBANK_RECEIPT_MODE=tbank"
+                )
+            if not self.tbank_receipt_mode:
+                raise ValueError("Укажите способ фискализации TBANK_RECEIPT_MODE")
         return self
 
     @model_validator(mode="after")

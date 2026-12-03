@@ -6,8 +6,9 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.config import get_settings
 from app.db import get_session
-from app.models import Customer, Order, ReturnLine, ReturnRequest
+from app.models import Customer, LivePaymentAttempt, Order, ReturnLine, ReturnRequest
 from app.services import acquiring
 from app.services import returns as returns_service
 from app.services.settlements import customer_totals
@@ -225,6 +226,25 @@ async def detail(
         warehouses=warehouses,
         accounts=accounts,
         documents=documents,
+        booked_bank_receipts=(
+            await session.execute(
+                select(
+                    LivePaymentAttempt.payment_id,
+                    LivePaymentAttempt.receipt_method,
+                    LivePaymentAttempt.status,
+                )
+                .where(
+                    LivePaymentAttempt.order_id == order.id,
+                    LivePaymentAttempt.booked_payment_id.is_not(None),
+                    LivePaymentAttempt.receipt_method.is_not(None),
+                )
+                .order_by(LivePaymentAttempt.id)
+            )
+        ).all(),
+        card_payment=(
+            await acquiring.payment_view(session, order.id, live=True)
+            if get_settings().tbank_live_enabled and not (meta and meta.manual) else None
+        ),
         start=local(meta.start if meta else order.created_at).strftime("%Y-%m-%dT%H:%M"),
         end=local(meta.end if meta else order.created_at).strftime("%Y-%m-%dT%H:%M"),
         balance=(await session.execute(customer_totals(order.customer_id))).one().balance,
