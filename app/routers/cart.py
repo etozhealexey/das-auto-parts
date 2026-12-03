@@ -9,6 +9,7 @@ from app.csrf import require_csrf
 from app.db import get_session
 from app.deps import get_cart_token, get_current_customer, login_redirect
 from app.models import Customer
+from app.receipt_consent import CHECKOUT_RECEIPT_VERSION, RECEIPT_CONSENT_TEXT
 from app.routers.acquiring import start_order_payment
 from app.services import cart as cart_service
 from app.services.cart import CartError, CheckoutForm, CheckoutReview
@@ -23,6 +24,9 @@ def render(request: Request, template: str, status_code: int = 200, **context):
     if template in ("checkout.html", "cart.html"):
         context["cart_version"] = cart_service.cart_version(context["items"])
         context["delivery_range"] = cart_service.delivery_range
+    if template == "checkout.html" and cart_service.checkout_offers_single_receipt():
+        context["receipt_consent_version"] = CHECKOUT_RECEIPT_VERSION
+        context["receipt_consent_text"] = RECEIPT_CONSENT_TEXT
     return templates.TemplateResponse(request, template, context, status_code=status_code)
 
 
@@ -197,6 +201,9 @@ async def checkout_submit(
     form = CheckoutForm(
         delivery_method=delivery_method, contact_name=contact_name, phone=phone, address=address,
         comment=comment, payment_method=payment_method,
+        accepted_receipt_terms=(
+            (await request.form()).getlist("receipt_consent_version") == [CHECKOUT_RECEIPT_VERSION]
+        ),
     )
     errors = form.validate()
     items = await cart_service.get_cart_items(session, customer, None)

@@ -545,3 +545,40 @@ def test_disabled_dispatch_is_final_in_checkout_transaction(client, db_sessionma
             return await session.scalar(select(Order.supplier_status))
     assert asyncio.run(state()) == "disabled"
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("enabled", "submitted", "accepted"),
+    [(True, "single-v2", True), (True, None, False), (True, "single-v1", False),
+     (True, ["single-v2", "single-v2"], False), (False, "single-v2", False)],
+)
+def test_checkout_records_only_presented_receipt_terms(
+    client, db_sessionmaker, monkeypatch, enabled, submitted, accepted
+):
+    from app.config import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "tbank_live_enabled", enabled)
+    monkeypatch.setattr(settings, "tbank_receipt_mode", "tbank")
+    monkeypatch.setattr(settings, "tbank_receipt_payment_method", "full_payment_on_consent")
+    prepare_checkout(client)
+    notice = "При оплате картой я соглашаюсь получить один чек полного расчёта."
+    page = client.get("/checkout").text
+    assert (notice in page) == enabled
+    assert ('name="receipt_consent_version" value="single-v2"' in page) == enabled
+
+    fields = CHECKOUT_FORM.copy()
+    if submitted is not None:
+        fields["receipt_consent_version"] = submitted
+    placed = shop_post(client, "/checkout", data=fields, follow_redirects=False)
+    assert placed.headers["location"] == "/orders/1?created=1"
+
+    async def evidence():
+        async with db_sessionmaker() as session:
+            order = await session.get(Order, 1)
+            return order.receipt_consent_text, order.receipt_consented_at, order.receipt_consent_version
+
+    consent, timestamp, version = asyncio.run(evidence())
+    assert version == ("single-v2" if accepted else None)
+    assert consent == (notice if accepted else None)
+    assert (timestamp is not None) == accepted

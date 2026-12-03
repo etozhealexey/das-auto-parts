@@ -1,0 +1,16 @@
+{% extends 'base.html' %}
+{% block title %}Оплата заказа {{ order.number }} — {{ settings.site_name }}{% endblock %}
+{% block content %}
+<div class="wrap section">
+  <h1 class="page-title">Оплата заказа {{ order.number }}</h1>
+  <form method="post" action="/orders/{{ order.id }}/payments/tbank/start" class="panel form">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="summary-row total"><span>К оплате</span><b>{{ order.total|money }}</b></div>
+    <p>{{ consent_text }}</p>
+    <div class="form-actions">
+      <button type="submit" name="receipt_choice" value="{{ offer.action }}" class="btn">Согласен, перейти к оплате</button>
+      <a class="link" href="/orders/{{ order.id }}">Вернуться к заказу</a>
+    </div>
+  </form>
+</div>
+{% endblock %}

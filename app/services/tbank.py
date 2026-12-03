@@ -219,7 +219,9 @@ class TBankClient:
         bank_receipt = self.settings.tbank_receipt_mode == "tbank"
         method = self.settings.tbank_receipt_payment_method
         if method == "full_payment_on_consent" and bank_receipt:
-            method = "full_payment" if single_receipt else "full_prepayment"
+            if not single_receipt:
+                raise TBankInitNotSent("Требуется согласие на чек полного расчёта")
+            method = "full_payment"
         elif single_receipt:
             raise TBankInitNotSent("Выбранный способ выдачи чека недоступен")
         ffd = self.settings.tbank_receipt_ffd

@@ -3,6 +3,7 @@
 import hashlib
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import uuid4
 
@@ -18,6 +19,11 @@ from app.models import (
     Order,
     OrderItem,
     PaymentAttempt,
+)
+from app.receipt_consent import (
+    CHECKOUT_RECEIPT_VERSION,
+    RECEIPT_CONSENT_TEXT,
+    offers_single_receipt,
 )
 from app.services import tbank_accounting as accounting
 from app.services.tbank import BankPayment, TBankClient, TBankInitNotSent, validate_payment_url
@@ -59,13 +65,8 @@ _RANK = {status: index for index, stage in enumerate(_STAGES) for status in stag
 
 @dataclass(frozen=True)
 class ReceiptOffer:
-    single: str
-    standard: str
-    text = (
-        "Нажимая «Оплатить с одним чеком», я соглашаюсь получить при 100% онлайн-оплате "
-        "один электронный кассовый чек с признаком «полный расчёт». "
-        "При передаче товара второй чек не выдаётся."
-    )
+    action: str
+    needs_confirmation: bool
 
 
 @dataclass(frozen=True)
@@ -77,7 +78,7 @@ class PaymentView:
     needs_refund_review: bool = False
     receipt_offer: ReceiptOffer | None = None
     resume_action: str = ""
-    receipt_method: str | None = None
+    show_status: bool = True
 
 
 def _can_retry(attempt: AcquiringAttempt) -> bool:
@@ -87,34 +88,35 @@ def _can_retry(attempt: AcquiringAttempt) -> bool:
 def _receipt_offer(order, attempt, settings) -> ReceiptOffer | None:
     if (
         order.tbank_demo
-        or not settings.tbank_live_enabled
-        or settings.tbank_receipt_mode != "tbank"
-        or settings.tbank_receipt_payment_method != "full_payment_on_consent"
+        or not offers_single_receipt(settings)
         or (attempt and not _can_retry(attempt))
     ):
         return None
-    # Связываем показанный выбор с заказом, редакцией текста и состоянием попыток.
-    scope = f"{order.id}/{attempt.id if attempt else 0}"
-    return ReceiptOffer(f"single-v1/{scope}", f"prepayment/{scope}")
+    consented = (
+        order.receipt_consent_version == CHECKOUT_RECEIPT_VERSION
+        and order.receipt_consent_text == RECEIPT_CONSENT_TEXT
+        and order.receipt_consented_at is not None
+    )
+    scope = f"{CHECKOUT_RECEIPT_VERSION}/{order.id}/{attempt.id if attempt else 0}"
+    return ReceiptOffer(f"{'pay' if consented else 'confirm'}-{scope}", not consented)
 
 
 def _resume_action(attempt) -> str:
     return f"resume/{attempt.id}"
 
 
-def _validate_receipt_choice(choice, order, previous, settings) -> bool:
-    """Возвращает True только для явного согласия из актуальной формы."""
-    active = previous is not None and not _can_retry(previous)
-    if choice is None:
-        # Старые страницы не содержали согласия на один чек до выдачи.
-        if active and isinstance(previous, LivePaymentAttempt) and previous.receipt_consent_text:
-            raise ReceiptChoiceChanged()
-        return False
-    if isinstance(previous, LivePaymentAttempt) and active and choice == _resume_action(previous):
-        return False
+def _validate_receipt_choice(choice, order, previous, settings) -> ReceiptOffer | None:
     offer = _receipt_offer(order, previous, settings)
-    if offer and choice in (offer.single, offer.standard):
-        return choice == offer.single
+    if offer:
+        if choice == offer.action:
+            return offer
+        raise ReceiptChoiceChanged()
+    active = isinstance(previous, LivePaymentAttempt) and not _can_retry(previous)
+    if active and choice == _resume_action(previous):
+        return None
+    # Старые страницы без маркера могут открыть уже созданную ссылку предоплаты.
+    if choice is None and not (active and previous.receipt_consent_text):
+        return None
     raise ReceiptChoiceChanged()
 
 
@@ -126,7 +128,13 @@ def _view(order: Order, attempt: AcquiringAttempt | None, reason: str | None = N
     can_pay = not stale_amount and reason is None and (live or order.status == "new")
     start = "Оплатить" if live else "Перейти к тестовой оплате"
     if attempt is None:
-        return PaymentView(reason or "Оплата ещё не начата", can_pay, False, start)
+        return PaymentView(
+            reason or "Оплата ещё не начата",
+            can_pay,
+            False,
+            start,
+            show_status=bool(reason or not live),
+        )
     status = attempt.status
     can_start = can_pay and (
         _can_retry(attempt) or (status in _RESUMABLE and bool(attempt.payment_url))
@@ -172,7 +180,6 @@ def _view(order: Order, attempt: AcquiringAttempt | None, reason: str | None = N
         action if can_start else "",
         needs_refund_review=live and status in accounting.REFUNDED,
         resume_action=_resume_action(attempt) if live and not _can_retry(attempt) else "",
-        receipt_method=attempt.receipt_method if live else None,
     )
 
 
@@ -346,7 +353,7 @@ async def start_payment(
         if model is LivePaymentAttempt and previous and previous.status in _SETTLED:
             return None
         settings = getattr(client, "settings", get_settings())
-        single_receipt = _validate_receipt_choice(receipt_choice, locked, previous, settings)
+        offer = _validate_receipt_choice(receipt_choice, locked, previous, settings)
         if model is LivePaymentAttempt:
             reason = await _live_reason(session, locked, settings, previous)
             if reason:
@@ -377,13 +384,17 @@ async def start_payment(
                 amount=amount,
                 customer_name=customer.name,
                 customer_inn=customer.inn,
-                single_receipt=single_receipt,
+                single_receipt=offer is not None,
             )
             receipt_args["receipt"] = receipt
             if receipt:
                 attempt_args["receipt_method"] = receipt["Items"][0]["PaymentMethod"]
-                if single_receipt:
-                    attempt_args["receipt_consent_text"] = ReceiptOffer.text
+                if offer:
+                    if offer.needs_confirmation:
+                        locked.receipt_consent_version = CHECKOUT_RECEIPT_VERSION
+                        locked.receipt_consent_text = RECEIPT_CONSENT_TEXT
+                        locked.receipt_consented_at = datetime.now(UTC)
+                    attempt_args["receipt_consent_text"] = locked.receipt_consent_text
         bank_order_id = uuid4().hex
         session.add(
             model(

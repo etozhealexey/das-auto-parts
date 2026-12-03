@@ -520,10 +520,16 @@ def part(name="Фильтр", price="3.23", qty=3):
         ("1.05", {}, {}),
     ],
 )
+@pytest.mark.parametrize("one_receipt", [False, True])
 async def test_live_init_contains_all_discounted_goods_and_signed_total(
-    ffd, receipt_fields, item_fields
+    ffd, receipt_fields, item_fields, one_receipt
 ):
-    settings = live_config(tbank_receipt_ffd=ffd)
+    settings = live_config(
+        tbank_receipt_ffd=ffd,
+        tbank_receipt_payment_method="full_payment_on_consent"
+        if one_receipt
+        else "full_prepayment",
+    )
 
     def respond(request):
         body = json.loads(request.content)
@@ -531,7 +537,7 @@ async def test_live_init_contains_all_discounted_goods_and_signed_total(
         assert body["Amount"] == 1100
         expected = {
             "PaymentObject": "commodity",
-            "PaymentMethod": "full_prepayment",
+            "PaymentMethod": "full_payment" if one_receipt else "full_prepayment",
             "Tax": "vat5",
             **item_fields,
         }
@@ -550,9 +556,18 @@ async def test_live_init_contains_all_discounted_goods_and_signed_total(
 
     client = TBankClient(settings, transport=httpx.MockTransport(respond))
     assert client.is_live
-    receipt = client.prepare_receipt(
-        amount=1100, items=[part(), part("", "1.31", 1)], email="buyer@example.org", phone=None
-    )
+    fields = {
+        "amount": 1100,
+        "items": [part(), part("", "1.31", 1)],
+        "email": "buyer@example.org",
+        "phone": None,
+    }
+    if one_receipt:
+        from app.services.tbank import TBankInitNotSent
+
+        with pytest.raises(TBankInitNotSent):
+            client.prepare_receipt(**fields)
+    receipt = client.prepare_receipt(single_receipt=one_receipt, **fields)
     assert (
         await client.init("shop-1", 1100, shop_order_id=17, receipt=receipt)
     ).payment_url == FORM

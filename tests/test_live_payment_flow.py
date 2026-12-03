@@ -48,9 +48,16 @@ def live_bank(monkeypatch):
     return sent
 
 
-def ordinary_order(client):
+def ordinary_order(client, *, accept_at_checkout=False):
     cart.prepare_checkout(client)
-    placed = shop_post(client, "/checkout", data=cart.CHECKOUT_FORM, follow_redirects=False)
+    form = dict(cart.CHECKOUT_FORM)
+    if accept_at_checkout:
+        checkout = client.get("/checkout").text
+        assert CONSENT_TEXT in checkout
+        form["receipt_consent_version"] = re.search(
+            r'name="receipt_consent_version" value="([^"]+)"', checkout
+        )[1]
+    placed = shop_post(client, "/checkout", data=form, follow_redirects=False)
     assert placed.headers["location"] == "/orders/1?created=1"
 
 
@@ -112,6 +119,7 @@ def test_customer_cannot_pay_another_customers_order(client, live_bank):
             "password2": "password1",
         },
     )
+    assert client.get("/orders/1/payments/tbank/consent").status_code == 404
     for action in ("start", "refresh"):
         route = f"/orders/1/payments/tbank/{action}"
         assert shop_post(client, route, follow_redirects=False).status_code == 404
@@ -161,12 +169,13 @@ def receipt_choice(live_bank, monkeypatch):
 
 START = "/orders/1/payments/tbank/start"
 FORM = "https://pay.tbank.ru/new/unit-test"
-SINGLE = "Оплатить с одним чеком"
-STANDARD = "Оплатить с чеком предоплаты"
+CONSENT = "/orders/1/payments/tbank/consent"
+CONSENT_TEXT = "При оплате картой я соглашаюсь получить один чек полного расчёта."
+CONFIRM = "Согласен, перейти к оплате"
 
 
-def choice_on_page(client, label):
-    page = client.get("/orders/1").text
+def choice_on_page(client, label, path="/orders/1"):
+    page = client.get(path).text
     choice = re.search(
         rf'<button[^>]+name="receipt_choice" value="([^"]+)"[^>]*>{label}</button>', page
     )
@@ -186,22 +195,40 @@ def notify_bank(client, inputs, status="CONFIRMED"):
     assert client.post("/payments/tbank/notification", json=event).text == "OK"
 
 
-@pytest.mark.parametrize(
-    ("action", "method"),
-    [(SINGLE, "full_payment"), (STANDARD, "full_prepayment"), (None, "full_prepayment")],
-)
-def test_receipt_choice_before_bank_and_confirmed_receipt_in_crm(
-    client, receipt_choice, db_sessionmaker, action, method
+@pytest.mark.parametrize("stale", [None, "single-v1/1/0", "prepayment/1/0", "pay-single-v2/1/0"])
+def test_obsolete_start_never_opens_bank_or_assumes_checkout_consent(client, receipt_choice, stale):
+    ordinary_order(client)
+    location = begin(client, stale)
+    assert location == "/orders/1?payment_issue=choice"
+    assert "Обновите карточку заказа" in client.get(location).text
+    assert not receipt_choice
+
+
+@pytest.mark.parametrize("accept_at_checkout", [True, False])
+def test_one_button_sends_full_receipt_only_after_customer_consent(
+    client, receipt_choice, db_sessionmaker, accept_at_checkout
 ):
     from tests.test_account import promote
 
-    ordinary_order(client)
+    ordinary_order(client, accept_at_checkout=accept_at_checkout)
     page = client.get("/orders/1").text
-    choice = choice_on_page(client, action) if action else None
-    assert SINGLE in page and STANDARD in page
+    assert page.count(">Оплатить</button>") == 1
+    assert "Оплата ещё не начата" not in page and "чек" not in page.lower()
+    if accept_at_checkout:
+        assert CONSENT not in page
+        assert client.get(CONSENT, follow_redirects=False).headers["location"] == "/orders/1"
+        choice = choice_on_page(client, "Оплатить")
+    else:
+        assert f'<form method="get" action="{CONSENT}">' in page and START not in page
+        confirmation = client.get(CONSENT)
+        assert confirmation.status_code == 200 and CONSENT_TEXT in confirmation.text
+        assert f'action="{START}"' in confirmation.text
+        choice = choice_on_page(client, CONFIRM, CONSENT)
+        assert client.post(START, data={"receipt_choice": choice}).status_code == 403
+    assert not receipt_choice
     assert begin(client, choice) == FORM
     (fields,) = receipt_choice
-    assert {line["PaymentMethod"] for line in fields["Receipt"]["Items"]} == {method}
+    assert {line["PaymentMethod"] for line in fields["Receipt"]["Items"]} == {"full_payment"}
     assert fields["Receipt"]["FfdVersion"] == "1.2"
     assert fields["Receipt"]["Taxation"] == "usn_income"
     assert fields["Receipt"]["Items"][0]["Tax"] == "none"
@@ -212,42 +239,55 @@ def test_receipt_choice_before_bank_and_confirmed_receipt_in_crm(
     async def verify():
         async with db_sessionmaker() as session:
             attempt = (await session.scalars(select(LivePaymentAttempt))).one()
-            assert attempt.order_id == 1 and attempt.created_at and attempt.receipt_method == method
-            if action == SINGLE:
-                assert attempt.receipt_consent_text in page
-                assert "соглашаюсь" in attempt.receipt_consent_text
-            else:
-                assert attempt.receipt_consent_text is None
+            order = await session.get(Order, 1)
+            assert order.status == "new" and order.receipt_consented_at
+            assert order.receipt_consent_version == "single-v2"
+            assert attempt.order_id == 1 and attempt.created_at
+            assert attempt.receipt_method == "full_payment"
+            assert attempt.receipt_consent_text == order.receipt_consent_text == CONSENT_TEXT
             assert attempt.booked_payment_id == (await session.scalars(select(Payment.id))).one()
-            assert (await session.get(Order, 1)).status == "new"
 
     asyncio.run(verify())
     promote(db_sessionmaker)
     shop_post(client, "/login", data={"email": "demo@test.ru", "password": "demo1234"})
     crm_page = client.get("/crm/orders/1").text
-    closing = "При передаче товара оформите чек зачёта предоплаты."
-    assert (closing in crm_page) == (method == "full_prepayment")
-    assert ("Закрывающий чек при передаче товара не требуется." in crm_page) == (
-        method == "full_payment"
-    )
+    assert "При передаче товара оформите чек зачёта предоплаты." not in crm_page
+    assert "Закрывающий чек при передаче товара не требуется." in crm_page
+
+
+def test_changed_terms_version_requires_confirmation_even_when_text_is_identical(
+    client, receipt_choice, monkeypatch
+):
+    from app.services import acquiring
+
+    ordinary_order(client, accept_at_checkout=True)
+    old_choice = choice_on_page(client, "Оплатить")
+    monkeypatch.setattr(acquiring, "CHECKOUT_RECEIPT_VERSION", "single-v3")
+    assert begin(client, old_choice) == "/orders/1?payment_issue=choice" and not receipt_choice
+    assert begin(client, "pay-single-v3/1/0") == "/orders/1?payment_issue=choice"
+    assert CONSENT in client.get("/orders/1").text and not receipt_choice
+    assert begin(client, choice_on_page(client, CONFIRM, CONSENT)) == FORM
 
 
 def test_old_link_and_confirmation_keep_their_receipt_after_switch(
     client, receipt_choice, monkeypatch, db_sessionmaker
 ):
     from app.config import get_settings
+    from tests.test_account import promote
 
     ordinary_order(client)
     settings = get_settings()
-    stale_choice = choice_on_page(client, SINGLE)
+    stale_choice = choice_on_page(client, CONFIRM, CONSENT)
     monkeypatch.setattr(settings, "tbank_receipt_payment_method", "full_prepayment")
     assert begin(client, stale_choice) != FORM and not receipt_choice
     assert begin(client) == FORM
     (old,) = receipt_choice
     monkeypatch.setattr(settings, "tbank_receipt_payment_method", "full_payment_on_consent")
-    assert SINGLE not in client.get("/orders/1").text
+    assert CONSENT not in client.get("/orders/1").text
     assert begin(client, stale_choice) != FORM
     assert begin(client, choice_on_page(client, "Продолжить оплату")) == FORM
+    assert begin(client) == FORM
+    assert {line["PaymentMethod"] for line in old["Receipt"]["Items"]} == {"full_prepayment"}
     notify_bank(client, old)
     assert begin(client, stale_choice) != FORM and len(receipt_choice) == 1
 
@@ -259,6 +299,9 @@ def test_old_link_and_confirmation_keep_their_receipt_after_switch(
             )
 
     asyncio.run(verify())
+    promote(db_sessionmaker)
+    shop_post(client, "/login", data={"email": "demo@test.ru", "password": "demo1234"})
+    assert "При передаче товара оформите чек зачёта предоплаты." in client.get("/crm/orders/1").text
 
 
 def test_retry_after_rejection_requires_new_choice_and_survives_policy_rollback(
@@ -268,8 +311,8 @@ def test_retry_after_rejection_requires_new_choice_and_survives_policy_rollback(
 
     ordinary_order(client)
     assert begin(client, "full_payment") != FORM and not receipt_choice
-    single = choice_on_page(client, SINGLE)
-    both = [single, choice_on_page(client, STANDARD)]
+    single = choice_on_page(client, CONFIRM, CONSENT)
+    both = [single, "prepayment/1/0"]
     assert begin(client, both) != FORM and not receipt_choice
     assert begin(client, single) == FORM
     resume = choice_on_page(client, "Продолжить оплату")
@@ -279,7 +322,7 @@ def test_retry_after_rejection_requires_new_choice_and_survives_policy_rollback(
     notify_bank(client, receipt_choice[0], status="REJECTED")
     for stale in (single, resume):
         assert begin(client, stale) != FORM and len(receipt_choice) == 1
-    assert begin(client, choice_on_page(client, SINGLE)) == FORM
+    assert begin(client, choice_on_page(client, "Оплатить")) == FORM
     monkeypatch.setattr(get_settings(), "tbank_receipt_payment_method", "full_payment")
     assert begin(client, choice_on_page(client, "Продолжить оплату")) == FORM
     assert len(receipt_choice) == 2
@@ -293,7 +336,10 @@ def test_crm_preserves_original_receipt_after_refund_without_instruction_to_clos
     from tests.test_account import promote
 
     ordinary_order(client)
-    assert begin(client, choice_on_page(client, STANDARD)) == FORM
+    settings = get_settings()
+    monkeypatch.setattr(settings, "tbank_receipt_payment_method", "full_prepayment")
+    assert begin(client) == FORM
+    monkeypatch.setattr(settings, "tbank_receipt_payment_method", "full_payment_on_consent")
     (fields,) = receipt_choice
     notify_bank(client, fields)
     notify_bank(client, fields, status=status)

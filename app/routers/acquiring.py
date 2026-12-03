@@ -3,7 +3,7 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
-from fastapi.responses import PlainTextResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,8 +13,10 @@ from app.csrf import require_csrf
 from app.db import get_session
 from app.deps import get_current_customer
 from app.models import Customer, Order
+from app.receipt_consent import RECEIPT_CONSENT_TEXT
 from app.services import acquiring
 from app.services.tbank import TBankClient, TBankError, parse_notification
+from app.templating import templates
 
 router = APIRouter()
 
@@ -40,6 +42,31 @@ async def owned_payment_order(
     if order is None:
         raise HTTPException(404, "Заказ не найден")
     return order
+
+
+@router.get("/orders/{order_id}/payments/tbank/consent", response_class=HTMLResponse)
+async def payment_consent(
+    request: Request,
+    order: Order = Depends(owned_payment_order),
+    customer: Customer = Depends(get_current_customer),
+    session: AsyncSession = Depends(get_session),
+):
+    detail = f"/orders/{order.id}"
+    if order.tbank_demo or not get_settings().tbank_accept_new_payments:
+        return RedirectResponse(detail, status_code=303)
+    offer = (await acquiring.payment_view(session, order.id, live=True)).receipt_offer
+    if not offer or not offer.needs_confirmation:
+        return RedirectResponse(detail, status_code=303)
+    return templates.TemplateResponse(
+        request,
+        "payment_consent.html",
+        {
+            "order": order,
+            "customer": customer,
+            "offer": offer,
+            "consent_text": RECEIPT_CONSENT_TEXT,
+        },
+    )
 
 
 @router.post("/orders/{order_id}/payments/tbank/start", dependencies=[Depends(require_csrf)])

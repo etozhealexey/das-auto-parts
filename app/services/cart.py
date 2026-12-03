@@ -14,6 +14,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.models import CartItem, Customer, Order, OrderItem, PriceOffer, TelegramOrderNotification
+from app.receipt_consent import (
+    CHECKOUT_RECEIPT_VERSION,
+    RECEIPT_CONSENT_TEXT,
+    offers_single_receipt,
+)
 from app.services.pricing.base import PriceProviderError, normalize_code
 from app.services.pricing.policy import PricePolicy
 from app.services.pricing.service import PricingService, latest_generation, utc_timestamp
@@ -126,6 +131,11 @@ async def recheck_items(items: list[CartItem], pricing: PricingService) -> list[
     return messages
 
 
+def checkout_offers_single_receipt() -> bool:
+    settings = get_settings()
+    return settings.tbank_accept_new_payments and offers_single_receipt(settings)
+
+
 @dataclass(frozen=True)
 class CheckoutForm:
     delivery_method: str  # Для новых заказов только delivery
@@ -134,6 +144,7 @@ class CheckoutForm:
     address: str = ""
     comment: str = ""
     payment_method: str = "standard"
+    accepted_receipt_terms: bool = False
 
     def validate(self) -> dict[str, str]:
         errors: dict[str, str] = {}
@@ -358,6 +369,10 @@ async def checkout(
         phone=form.phone.strip(),
         comment=form.comment.strip() or None,
     )
+    if form.accepted_receipt_terms and not tbank_demo and checkout_offers_single_receipt():
+        order.receipt_consent_version = CHECKOUT_RECEIPT_VERSION
+        order.receipt_consent_text = RECEIPT_CONSENT_TEXT
+        order.receipt_consented_at = func.now()
     for i in items:
         order.items.append(
             OrderItem(

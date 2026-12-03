@@ -418,14 +418,19 @@ async def test_unknown_single_receipt_init_preserves_choice_and_never_opens_seco
                 session, await session.get(Order, 1), bank, receipt_choice=choice
             )
 
-    first = asyncio.create_task(choose(offer.single))
+    assert offer.needs_confirmation
+    first = asyncio.create_task(choose(offer.action))
     try:
         await asyncio.wait_for(started.wait(), timeout=5)
         async with regular() as session:
             attempt = (await session.scalars(select(LivePaymentAttempt))).one()
-            assert attempt.receipt_consent_text == offer.text and attempt.created_at
+            assert (
+                attempt.receipt_consent_text
+                == "При оплате картой я соглашаюсь получить один чек полного расчёта."
+            )
+            assert attempt.created_at
             assert attempt.payment_id is None and attempt.receipt_method == "full_payment"
-        for duplicate in (offer.single, offer.standard, None):
+        for duplicate in (offer.action, "prepayment/1/0", None):
             with pytest.raises(acquiring.ReceiptChoiceChanged):
                 await choose(duplicate)
     finally:

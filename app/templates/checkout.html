@@ -45,8 +45,11 @@
       </div>
       {% endif %}
       {% if errors.get('payment_method') %}<p class="field-error" role="alert">{{ errors.payment_method }}</p>{% endif %}
+      {% if receipt_consent_version %}
+      <p class="muted" id="receipt-terms">{{ receipt_consent_text }}</p>
+      {% endif %}
       <div class="form-actions">
-        <button class="btn" type="submit">Подтвердить заказ</button>
+        <button class="btn" type="submit"{% if receipt_consent_version %} name="receipt_consent_version" value="{{ receipt_consent_version }}" aria-describedby="receipt-terms"{% endif %}>Подтвердить заказ</button>
         <a class="link" href="/cart">Вернуться в корзину</a>
       </div>
     </form>
