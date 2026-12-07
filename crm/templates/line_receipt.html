@@ -1,0 +1,27 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import hidden with context %}
+{% block content %}
+  <p><a href="/crm/orders/{{ order.id }}">← {{ order.number }}</a></p>
+  <h1>Закупка по приходной накладной</h1>
+  <p>{{ item.brand }} {{ item.code }} · {{ item.name }} · {{ item.qty }} шт.</p>
+  {% if rows %}
+    <form method="post" class="panel" action="/crm/orders/{{ order.id }}/lines/{{ item.id }}/receipt">
+      {{ hidden() }}
+      <input type="hidden" name="version" value="{{ meta.version }}">
+      <label>Строка прихода
+        <select name="movement_id" required>
+          <option value="">Выберите накладную</option>
+          {% for movement, doc, warehouse in rows %}
+            <option value="{{ movement.id }}">№{{ doc.id }} · {{ doc.reference }} · {{ doc.created_at|date }} · {{ warehouse }} · {{ (movement.value / movement.qty)|money }} за шт.</option>
+          {% endfor %}
+        </select>
+      </label>
+      <p class="muted">Цена из выбранной накладной будет учтена в закупке этой позиции. Остатки склада сохранятся.</p>
+      <button>Применить закупочную цену</button>
+    </form>
+  {% else %}
+    <p>Нет доступных приходов этого товара с указанной закупочной ценой{% if order.status in ('shipped','done') %} на дату реализации{% endif %}.</p>
+  {% endif %}
+  {% if page > 1 %}<a href="?page={{ page - 1 }}">Назад</a>{% endif %}
+  {% if more %}<a href="?page={{ page + 1 }}">Далее</a>{% endif %}
+{% endblock %}

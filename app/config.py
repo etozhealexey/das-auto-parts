@@ -105,8 +105,12 @@ class Settings(BaseSettings):
 
     site_name: str = "Das-Auto-Parts"
     site_city: str = "Санкт-Петербург, склад Шушары"
-    site_phone: str = "8-800-700-95-70"
+    site_phone: str = "+7 (993) 961-25-08"
     timezone: str = "Europe/Moscow"  # в каком поясе показывать даты и сроки
+
+    @property
+    def site_phone_href(self) -> str:
+        return "tel:" + self.site_phone.translate(str.maketrans("", "", " ()-"))
 
     def tbank_can_issue_receipt(self, order_status: str) -> bool:
         if not self.tbank_live_enabled or self.tbank_receipt_mode != "tbank":

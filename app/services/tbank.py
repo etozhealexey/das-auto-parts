@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import json
+import logging
 import re
 import ssl
 from dataclasses import dataclass, field
@@ -14,8 +15,11 @@ import httpx
 from app.config import Settings
 from app.models import OrderItem
 
+logger = logging.getLogger(__name__)
+
 _API = "https://securepay.tinkoff.ru/v2"
 _FORM_HOSTS = {
+    "pay.tbank-online.com",  # Форма из ответа рабочего терминала на Init.
     "pay.tbank.ru",
     "securepayments.tinkoff.ru",
     "securepay.tinkoff.ru",
@@ -305,17 +309,20 @@ class TBankClient:
         except (OSError, httpx.HTTPError):
             raise TBankError("Не удалось связаться с Т-Банком") from None
         result = _read_json(response.content)
-        # 204/205 — ошибка аутентификации; 308/309/310/329/334 — входные данные чека.
+        # 204/205/501 — ошибка аутентификации или терминал не найден; 308/309/310/329/334 — входные данные чека.
         # Сбой самой кассы (311/312) оставляет исход неизвестным.
         # https://developer.tbank.ru/eacq/intro/errors/error-codes
         code = str(result.get("ErrorCode"))
+        if method == "Init" and result.get("Success") is False:
+            safe_code = code if re.fullmatch(r"[0-9]{1,6}", code) else "unknown"
+            logger.warning("Т-Банк отклонил Init (ErrorCode=%s)", safe_code)
         receipt_rejected = self.is_live and (
             code == "309" or ("Receipt" in fields and code in {"308", "310", "329", "334"})
         )
         if (
             method == "Init"
             and result.get("Success") is False
-            and (code in {"204", "205"} or receipt_rejected)
+            and (code in {"204", "205", "501"} or receipt_rejected)
             and result.get("TerminalKey", self.terminal_key) == self.terminal_key
             and result.get("OrderId", fields["OrderId"]) == fields["OrderId"]
             and (
@@ -365,11 +372,16 @@ class TBankClient:
             or result.get("Status") != "NEW"
         ):
             raise _invalid()
+        try:
+            form_url = validate_payment_url(result.get("PaymentURL"))
+        except TBankError:
+            logger.warning("Недопустимый адрес платёжной формы в ответе Init Т-Банка")
+            raise
         return _payment(
             result,
             order_id,
             self.terminal_key,
-            payment_url=validate_payment_url(result.get("PaymentURL")),
+            payment_url=form_url,
         )
 
     async def get_state(self, payment_id: str) -> BankPayment:

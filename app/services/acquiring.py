@@ -79,6 +79,8 @@ class PaymentView:
     receipt_offer: ReceiptOffer | None = None
     resume_action: str = ""
     show_status: bool = True
+    awaiting_result: bool = False
+    form_unavailable: bool = False
 
 
 def _can_retry(attempt: AcquiringAttempt) -> bool:
@@ -139,9 +141,13 @@ def _view(order: Order, attempt: AcquiringAttempt | None, reason: str | None = N
     can_start = can_pay and (
         _can_retry(attempt) or (status in _RESUMABLE and bool(attempt.payment_url))
     )
+    unresolved = not attempt.init_not_created and status is None
+    missing_form = status in _RESUMABLE and not attempt.payment_url
     if attempt.init_not_created:
         label = "Не удалось создать платёж"
-    elif status is None or (status in _RESUMABLE and not attempt.payment_url):
+    elif live and missing_form:
+        label = "Банк уже создал платёж. Ссылка на форму недоступна."
+    elif unresolved or missing_form:
         label = "Результат уточняется. Проверьте статус платежа"
     elif status in _DECLINED:
         label = "Платёж не выполнен"
@@ -180,6 +186,8 @@ def _view(order: Order, attempt: AcquiringAttempt | None, reason: str | None = N
         action if can_start else "",
         needs_refund_review=live and status in accounting.REFUNDED,
         resume_action=_resume_action(attempt) if live and not _can_retry(attempt) else "",
+        awaiting_result=unresolved or missing_form,
+        form_unavailable=live and missing_form,
     )
 
 

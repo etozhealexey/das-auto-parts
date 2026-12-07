@@ -15,11 +15,7 @@
 
 <div class="utility">
   <div class="wrap">
-    <div class="utility-left">
-      <span>📍 {{ settings.site_city }}</span>
-      <span class="utility-sep">·</span>
-      <a href="/contacts#delivery">Доставка</a>
-    </div>
+    <a href="/contacts#delivery">Доставка</a>
     <div class="utility-right">
       <a href="/catalog">Производители</a>
       <a href="/settlements">Мои договоры</a>
@@ -49,13 +45,8 @@
         <button type="submit">Найти</button>
       </div>
     </form>
+    <a class="header-phone" href="{{ settings.site_phone_href }}">{{ settings.site_phone }}</a>
     <div class="header-actions">
-      {% if customer and customer.manager_name %}
-      <div class="manager-box">
-        <div class="label">Ваш менеджер · {{ customer.manager_name }}</div>
-        <div class="phone">{{ customer.manager_phone }}</div>
-      </div>
-      {% endif %}
       <a class="icon-btn" href="/promo">
         <span class="badge">3</span>
         {{ icon('bell') }}
@@ -120,7 +111,7 @@
     </div>
     <div>
       <h4>Контакты</h4>
-      <a href="tel:{{ settings.site_phone }}">{{ settings.site_phone }}</a>
+      <a href="{{ settings.site_phone_href }}">{{ settings.site_phone }}</a>
       <a href="/contacts#director">Написать директору</a>
       <a href="/contacts#delivery">Доставка</a>
     </div>

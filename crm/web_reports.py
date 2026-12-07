@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.db import get_session
-from app.models import Customer, Order
+from app.models import Customer, Order, ReturnLine
 from app.services.settlements import credited_lines, customer_totals
 from crm import documents
 from crm.common import TZ, audit, finish, integer, local, manager, mutation, redirect, render, text
@@ -26,6 +26,7 @@ from crm.models import (
     Warehouse,
 )
 from crm.orders import get_order, version
+from crm.report_profit import gross_profit
 
 router = APIRouter()
 
@@ -157,15 +158,15 @@ async def report_data(session, start, end):
     credits = (
         await session.execute(
             credited_lines()
+            .add_columns(ReturnLine.order_item_id)
             .where(ReturnCredit.created_at >= since, ReturnCredit.created_at < until)
             .order_by(ReturnCredit.id)
         )
     ).all()
-    revenue = sum((o.total for o, _ in sold), Decimal(0)) - sum(c.price * c.qty for c, _ in credits)
-    cost = sum((i.supplier_price * i.qty for o, _ in sold for i in o.items), Decimal(0))
-    cost -= sum(c.cost * c.qty for c, _ in credits)
-    missing_cost = sum(1 for o, _ in sold for i in o.items if i.supplier_price == 0)
-    missing_cost += sum(c.cost == 0 for c, _ in credits)
+    revenue = sum((o.total for o, _ in sold), Decimal(0)) - sum(
+        c.price * c.qty for c, _, _ in credits
+    )
+    profit = await gross_profit(session, sold, credits)
     stocks = (
         await session.execute(
             select(
@@ -242,8 +243,7 @@ async def report_data(session, start, end):
         "entries": entries,
         "accounts": accounts,
         "revenue": revenue,
-        "cost": cost,
-        "missing_cost": missing_cost,
+        "profit": profit,
         "income": sum(day["income"] for day in daily),
         "expense": sum(day["expense"] for day in daily),
         "stocks": stocks,
@@ -287,9 +287,20 @@ async def export(
     out = io.StringIO()
     writer = csv.writer(out, delimiter=";")
     writer.writerow(["Раздел", "Документ / контрагент", "Дата", "Сумма"])
+    profit = data["profit"]
+    writer.writerow(["Валовая прибыль", profit.status, "", profit.total])
+    if profit.missing_lines:
+        writer.writerow(
+            [
+                "Реализация без данных о закупке",
+                f"Строк операций без закупки: {profit.missing_lines}",
+                "",
+                profit.missing_revenue,
+            ]
+        )
     for order, stamp in data["sold"]:
         writer.writerow(["Продажа", safe(order.number), local(stamp).date(), order.total])
-    for credit, request_row in data["credits"]:
+    for credit, request_row, _ in data["credits"]:
         writer.writerow(
             [
                 "Сторно возврата" if credit.reversal_of else "Возврат продажи",

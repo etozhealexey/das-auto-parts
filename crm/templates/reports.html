@@ -24,9 +24,13 @@
       <strong>{{ expense|money }}</strong>
     </article>
     <article>
-      <span>Наценка по заказам</span>
-      <strong>{{ '—' if missing_cost else (revenue-cost)|money }}</strong>
-      <small>{{ 'Не задана закупка у ' ~ missing_cost ~ ' позиций' if missing_cost else 'Продажи минус закупочная стоимость' }}</small>
+      <span>Валовая прибыль</span>
+      <strong>{{ profit.total|money }}</strong>
+      <small>{{ profit.status }}</small>
+      {% if profit.missing_lines %}
+        <small>Строк операций без закупки: {{ profit.missing_lines }}.
+          Реализация по ним за вычетом возвратов: {{ profit.missing_revenue|money }}.</small>
+      {% endif %}
     </article>
     <article>
       <span>Закупки с учётом исправлений</span>

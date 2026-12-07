@@ -430,6 +430,7 @@ async def test_init_ca_file_error_precedes_transport(tmp_path):
     [
         ({"ErrorCode": "204"}, True),
         ({"ErrorCode": 205}, True),
+        ({"ErrorCode": "501"}, True),
         ({"ErrorCode": "20"}, False),
         ({"ErrorCode": "3"}, False),
         ({"ErrorCode": "204", "PaymentId": "123"}, False),
@@ -777,3 +778,66 @@ async def test_missing_required_bank_receipt_in_external_mode_can_be_corrected()
     with pytest.raises(TBankError) as error:
         await client.get_state("82719")
     assert not isinstance(error.value, TBankInitNotSent)
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "pay.tbank-online.com",
+        "pay.tbank-online.com.example.org",
+        "extra.pay.tbank-online.com",
+        "pay-tbank-online.com",
+        "pay.tbank-online.com:444",
+        "pay.tbank-online.com@example.org",
+        "example.org@pay.tbank-online.com",
+    ],
+)
+async def test_live_init_accepts_exact_bank_form_host(host):
+    form = f"https://{host}/unit-form"
+    amount = 12030
+    settings = live_config(tbank_receipt_payment_method="full_payment_on_consent")
+
+    def respond(request):
+        body = json.loads(request.content)
+        assert request.url.path == "/v2/Init"
+        assert body["Receipt"]["CustomerInn"] == "7707083893"
+        assert body["Receipt"]["Customer"] == "ООО Покупатель"
+        assert body["Receipt"]["Items"][0]["PaymentMethod"] == "full_payment"
+        return httpx.Response(
+            200,
+            json=BASE
+            | {
+                "TerminalKey": settings.tbank_terminal_key,
+                "Amount": amount,
+                "PaymentURL": form,
+            },
+        )
+
+    client = TBankClient(settings, transport=httpx.MockTransport(respond))
+    receipt = client.prepare_receipt(
+        items=[part(price="120.30", qty=1)],
+        email="buyer@example.org",
+        phone=None,
+        amount=amount,
+        customer_inn="7707083893",
+        customer_name="ООО Покупатель",
+        single_receipt=True,
+    )
+    if host == "pay.tbank-online.com":
+        assert (
+            await client.init("shop-1", amount, shop_order_id=14, receipt=receipt)
+        ).payment_url == form
+    else:
+        with pytest.raises(TBankError):
+            await client.init("shop-1", amount, shop_order_id=14, receipt=receipt)
+
+
+@pytest.mark.parametrize(("code", "logged"), [("309", "309"), ("private-message", "unknown")])
+async def test_init_refusal_log_contains_only_safe_code(code, logged, caplog):
+    with pytest.raises(TBankError):
+        await fake({"ErrorCode": code, "Success": False, "Details": "private-message"}).init(
+            "shop-1", 1100, shop_order_id=17
+        )
+    assert [r.getMessage() for r in caplog.records if r.name == "app.services.tbank"] == [
+        f"Т-Банк отклонил Init (ErrorCode={logged})"
+    ]

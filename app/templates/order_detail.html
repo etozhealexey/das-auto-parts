@@ -31,49 +31,57 @@
       {% if order.comment %}<div class="summary-row"><span>Комментарий</span><b>{{ order.comment }}</b></div>{% endif %}
       <div class="summary-row total"><span>Итого</span><b>{{ order.total|money }}</b></div>
       {% if payment %}
-      {% if order.tbank_demo %}<h3 class="form-title">Тестовая оплата через Т-Банк</h3>{% endif %}
-      {% if payment.show_status %}<p aria-live="polite">{{ payment.label }}</p>{% endif %}
-      {% if settings.tbank_demo_enabled or (not order.tbank_demo and settings.tbank_live_enabled) %}
-        {% if request.query_params.get('payment_issue') == 'start' %}
-        <p class="field-error" role="alert">Заказ сохранён. Открыть платёжную форму не удалось. {% if payment.can_start %}Попробуйте перейти к оплате ещё раз.{% elif payment.can_refresh %}Проверьте статус в банке.{% endif %}</p>
-        {% elif request.query_params.get('payment_issue') == 'choice' %}
-        <p class="field-error" role="alert">Условия оплаты изменились. Обновите карточку заказа и нажмите «Оплатить».</p>
-        {% elif request.query_params.get('payment_issue') == 'refresh' %}
-        <p class="field-error" role="alert">Получить статус из банка не удалось. Повторите проверку позже.</p>
-        {% endif %}
-        {% if payment.can_start and not order.tbank_demo and not settings.tbank_accept_new_payments %}
-        <p class="muted">Приём новых платежей временно приостановлен.</p>
-        {% elif payment.can_start and payment.receipt_offer and payment.receipt_offer.needs_confirmation %}
-        <form method="get" action="/orders/{{ order.id }}/payments/tbank/consent">
-          <button type="submit" class="btn">Оплатить</button>
-        </form>
-        {% elif payment.can_start %}
-        <form method="post" action="/orders/{{ order.id }}/payments/tbank/start">
-          <input type="hidden" name="csrf" value="{{ csrf }}">
-          {% if payment.receipt_offer %}
-          <button type="submit" name="receipt_choice" value="{{ payment.receipt_offer.action }}" class="btn">Оплатить</button>
-          {% elif payment.resume_action %}
-          <button type="submit" name="receipt_choice" value="{{ payment.resume_action }}" class="btn">{{ payment.action_label }}</button>
-          {% else %}
-          <button type="submit" class="btn">{{ payment.action_label }}</button>
+      <div class="order-payment">
+        {% if order.tbank_demo %}<h3 class="form-title">Тестовая оплата через Т-Банк</h3>{% endif %}
+        {% set issue = request.query_params.get('payment_issue') %}
+        {% if payment.show_status %}<p aria-live="polite">{{ payment.label }}</p>{% endif %}
+        {% if settings.tbank_demo_enabled or (not order.tbank_demo and settings.tbank_live_enabled) %}
+          {% if issue == 'start' and (payment.can_start or payment.awaiting_result) %}
+          <p class="field-error" role="alert">Заказ сохранён. Не удалось открыть платёжную форму.</p>
+          {% elif issue == 'choice' and payment.can_start %}
+          <p class="field-error" role="alert">Условия оплаты изменились. Обновите карточку заказа.</p>
+          {% elif issue == 'refresh' and payment.can_refresh %}
+          <p class="field-error" role="alert">Не удалось уточнить статус в банке. Попробуйте ещё раз позже.</p>
           {% endif %}
-        </form>
+          {% if payment.can_start and not order.tbank_demo and not settings.tbank_accept_new_payments %}
+          <p class="muted">Приём новых платежей временно приостановлен.</p>
+          {% elif payment.can_start and payment.receipt_offer and payment.receipt_offer.needs_confirmation %}
+          <form method="get" action="/orders/{{ order.id }}/payments/tbank/consent">
+            <button type="submit" class="btn">Оплатить</button>
+          </form>
+          {% elif payment.can_start %}
+          <form method="post" action="/orders/{{ order.id }}/payments/tbank/start">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            {% if payment.receipt_offer %}
+            <button type="submit" name="receipt_choice" value="{{ payment.receipt_offer.action }}" class="btn">Оплатить</button>
+            {% elif payment.resume_action %}
+            <button type="submit" name="receipt_choice" value="{{ payment.resume_action }}" class="btn">{{ payment.action_label }}</button>
+            {% else %}
+            <button type="submit" class="btn">{{ payment.action_label }}</button>
+            {% endif %}
+          </form>
+          {% endif %}
+          {% if payment.can_refresh %}
+          <form method="post" action="/orders/{{ order.id }}/payments/tbank/refresh">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <button type="submit" class="btn{% if payment.can_start %} ghost{% endif %}">Проверить статус в банке</button>
+          </form>
+          {% endif %}
+          {% if payment.form_unavailable and not order.tbank_demo %}
+          <a class="link order-support" href="/contacts">Связаться с магазином</a>
+          {% endif %}
+        {% else %}
+          <p class="muted">Тестовая оплата отключена.</p>
         {% endif %}
-        {% if payment.can_refresh %}
-        <form method="post" action="/orders/{{ order.id }}/payments/tbank/refresh">
-          <input type="hidden" name="csrf" value="{{ csrf }}">
-          <button type="submit" class="btn ghost small">Проверить статус в банке</button>
-        </form>
+      </div>
+      {% endif %}
+      <nav class="order-links" aria-label="Действия с заказом">
+        {% if not order.tbank_demo %}
+        <a class="btn ghost" href="/orders/{{ order.id }}/return" data-return-open>Оформить возврат</a>
+        <a class="link" href="/returns">Мои заявки на возврат</a>
         {% endif %}
-      {% else %}
-        <p class="muted">Тестовая оплата отключена.</p>
-      {% endif %}
-      {% endif %}
-      {% if not order.tbank_demo %}
-      <a class="btn ghost small" href="/orders/{{ order.id }}/return" data-return-open>Оформить возврат</a>
-      <a class="link" href="/returns">Мои заявки на возврат</a>
-      {% endif %}
-      <a class="link" href="/orders">← Все заказы</a>
+        <a class="link" href="/orders">← Все заказы</a>
+      </nav>
     </div>
   </div>
 </div>

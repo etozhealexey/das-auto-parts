@@ -76,6 +76,9 @@ class OrderLineMeta(Base):
     )
     product_id: Mapped[int] = mapped_column(ForeignKey("crm_products.id"))
     warehouse_id: Mapped[int | None] = mapped_column(ForeignKey("crm_warehouses.id"))
+    cost_receipt_movement_id: Mapped[int | None] = mapped_column(
+        ForeignKey("crm_stock_movements.id", name="fk_crm_line_cost_receipt")
+    )
     base_price: Mapped[Decimal] = mapped_column(Numeric(12, 2))
     issued: Mapped[bool] = mapped_column(Boolean, default=False)
 

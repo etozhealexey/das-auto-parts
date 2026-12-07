@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from decimal import Decimal
 
 from fastapi import HTTPException
@@ -63,7 +64,14 @@ async def lock_warehouse(session, warehouse_id):
 
 async def document(session, actor_id, kind, warehouse_id, **values):
     await lock_warehouse(session, warehouse_id)
-    result = StockDocument(actor_id=actor_id, kind=kind, warehouse_id=warehouse_id, **values)
+    # Сравниваем с моментом реализации по времени проведения документа после блокировки склада.
+    result = StockDocument(
+        actor_id=actor_id,
+        kind=kind,
+        warehouse_id=warehouse_id,
+        created_at=datetime.now(UTC),
+        **values,
+    )
     session.add(result)
     await session.flush()
     return result

@@ -12,7 +12,7 @@ from app.models import Customer, LivePaymentAttempt, Order, ReturnLine, ReturnRe
 from app.services import acquiring
 from app.services import returns as returns_service
 from app.services.settlements import customer_totals
-from crm import orders, return_credits
+from crm import orders, purchase_costs, return_credits
 from crm.common import (
     COLORS,
     STATUS,
@@ -28,7 +28,14 @@ from crm.common import (
     templates,
     text,
 )
-from crm.models import CashAccount, OrderLineMeta, OrderMeta, PrintDocument, Warehouse
+from crm.models import (
+    CashAccount,
+    OrderLineMeta,
+    OrderMeta,
+    PrintDocument,
+    StockMovement,
+    Warehouse,
+)
 
 router = APIRouter()
 
@@ -214,6 +221,7 @@ async def detail(
             .order_by(PrintDocument.id.desc())
         )
     ).all()
+    lock_reason = await orders.line_lock_reason(session, order, meta)
     return render(
         request,
         user,
@@ -222,7 +230,15 @@ async def detail(
         order=order,
         meta=meta,
         line_meta=line_meta,
-        line_lock_reason=await orders.line_lock_reason(session, order, meta),
+        line_lock_reason=lock_reason,
+        linked_receipts=await purchase_costs.linked_receipts(
+            session, [m.item_id for m in line_meta.values() if m.cost_receipt_movement_id]
+        ),
+        receipt_selectable={
+            i.id
+            for i in order.items
+            if purchase_costs.can_link_receipt(order, meta, i, line_meta.get(i.id), lock_reason)
+        },
         warehouses=warehouses,
         accounts=accounts,
         documents=documents,
@@ -243,7 +259,8 @@ async def detail(
         ).all(),
         card_payment=(
             await acquiring.payment_view(session, order.id, live=True)
-            if get_settings().tbank_live_enabled and not (meta and meta.manual) else None
+            if get_settings().tbank_live_enabled and not (meta and meta.manual)
+            else None
         ),
         start=local(meta.start if meta else order.created_at).strftime("%Y-%m-%dT%H:%M"),
         end=local(meta.end if meta else order.created_at).strftime("%Y-%m-%dT%H:%M"),
@@ -294,6 +311,68 @@ async def edit_line(
         return redirect(op.result)
     order, meta = await orders.get_order(session, order_id, True)
     await orders.edit_line(session, user, order, meta, item_id, data)
+    return await finish(session, op, f"/crm/orders/{order_id}")
+
+
+async def receipt_line(session, order, meta, item_id):
+    item = next((i for i in order.items if i.id == item_id), None)
+    if item is None:
+        raise HTTPException(404, "Позиция не найдена")
+    line = await session.get(OrderLineMeta, item.id)
+    lock_reason = await orders.line_lock_reason(session, order, meta)
+    if not purchase_costs.can_link_receipt(order, meta, item, line, lock_reason):
+        raise HTTPException(409, "Выбор прихода для этой позиции недоступен")
+    return item, line
+
+
+@router.get("/orders/{order_id}/lines/{item_id}/receipt")
+async def choose_receipt(
+    order_id: int,
+    item_id: int,
+    request: Request,
+    user=Depends(manager),
+    session: AsyncSession = Depends(get_session),
+):
+    order, meta = await orders.get_order(session, order_id)
+    item, line = await receipt_line(session, order, meta, item_id)
+    page = integer(request.query_params.get("page", 1), 1, 100000)
+    options = purchase_costs.receipt_options(purchase_costs.purchase_cutoff(order, meta)).where(
+        StockMovement.product_id == line.product_id
+    )
+    rows = (await session.execute(options.offset((page - 1) * 50).limit(51))).all()
+    return render(
+        request,
+        user,
+        "line_receipt.html",
+        active="orders",
+        order=order,
+        meta=meta,
+        item=item,
+        rows=rows[:50],
+        page=page,
+        more=len(rows) > 50,
+    )
+
+
+@router.post("/orders/{order_id}/lines/{item_id}/receipt")
+async def bind_receipt(
+    order_id: int,
+    item_id: int,
+    request: Request,
+    user=Depends(manager),
+    session: AsyncSession = Depends(get_session),
+):
+    data, op, replay = await mutation(
+        request, session, user, f"order.line.receipt:{order_id}:{item_id}"
+    )
+    if replay:
+        return redirect(op.result)
+    order, meta = await orders.get_order(session, order_id, True)
+    orders.version(meta, data)
+    item, line = await receipt_line(session, order, meta, item_id)
+    await purchase_costs.link_receipt(
+        session, user, order, meta, item, line, integer(data.get("movement_id"), 1, 2147483647)
+    )
     return await finish(session, op, f"/crm/orders/{order_id}")
 
 

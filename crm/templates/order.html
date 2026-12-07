@@ -115,7 +115,20 @@
                 {% endif %}
               </td>
               <td>{{ i.supplier or '—' }}</td>
-              <td>{{ i.supplier_price|money }}</td>
+              <td>
+                {% set receipt = linked_receipts.get(i.id) %}
+                {% if not i.supplier_price and not receipt and i.id in receipt_selectable %}
+                  Не указана
+                {% else %}
+                  {{ (i.supplier_price or (receipt.cost if receipt else 0))|money }}
+                {% endif %}
+                {% if receipt %}
+                  <br><a href="/crm/stock/{{ receipt.id }}">Приход №{{ receipt.id }} · {{ receipt.reference }}</a>
+                {% endif %}
+                {% if i.id in receipt_selectable %}
+                  <br><a href="/crm/orders/{{ order.id }}/lines/{{ i.id }}/receipt">{{ 'Изменить приход' if receipt else 'Выбрать приход' }}</a>
+                {% endif %}
+              </td>
               <td>{{ i.price|money }}</td>
               <td>
                 {% if line_lock_reason %}
@@ -191,7 +204,7 @@
         </label>
         <div class="wide">
           <button>Добавить товар</button>
-          <p class="muted">Новый товар сохранится в справочнике. Товар со склада спишется при отгрузке или выполнении заказа.</p>
+          <p class="muted">Новый товар сохранится в справочнике. Для позиции «Под заказ» с пустой закупкой выберите приход в добавленной строке. Товар со склада спишется при отгрузке или выполнении заказа.</p>
         </div>
       </form>
     </section>

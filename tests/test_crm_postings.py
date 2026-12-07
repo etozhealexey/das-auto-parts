@@ -8,7 +8,7 @@ from sqlalchemy import func, select
 
 from app.models import Order, Payment
 from crm.finance import supplier_statement
-from crm.models import CashAccount, OrderMeta, PrintDocument, Product, Stock
+from crm.models import CashAccount, OrderMeta, PrintDocument, Product, ReturnCredit, Stock
 from tests import test_crm as fixtures
 from tests.test_crm import (
     form,
@@ -210,12 +210,143 @@ def test_report_and_search_order_snapshot(crm, db_sessionmaker):
     assert f"Продажа;CRM-{10000 + oid};2026-11-07;200.02" in csv
 
 
+def test_report_profit_with_missing_cost_discount_and_returns(crm):
+    oid = make_order(crm)
+    assert line(crm, oid, qty=2, price=100, cost=40).status_code == 200
+    assert line(crm, oid, code="UNKNOWN", qty=2, price=50, cost=0).status_code == 200
+    assert save(crm, oid, discount=10, status="done").status_code == 200
+    assert (
+        post(
+            crm,
+            f"/orders/{oid}/return",
+            {
+                "reason": "Возврат",
+                "qty_1": 1,
+                "qty_2": 1,
+            },
+        ).status_code
+        == 200
+    )
+    assert post(crm, "/crm/returns/1", {"status": "approved"}).status_code == 200
+    assert (
+        post(
+            crm,
+            "/crm/returns/1/receive",
+            {
+                "qty_1": 1,
+                "qty_2": 1,
+                "version": 0,
+            },
+        ).status_code
+        == 200
+    )
+    # Сторно принятой позиции с известной закупкой возвращает её маржу.
+    assert post(crm, "/crm/returns/1/credits/1/reverse", {"reason": "Ошибка"}).status_code == 200
+
+    html = crm.get("/crm/reports").text
+    assert "<strong>100.00 ₽</strong>" in html
+    assert "Частичный расчёт" in html and "Строк операций без закупки: 2" in html
+    assert "<strong>225.00 ₽</strong>" in html and "45.00 ₽" in html
+    csv = crm.get("/crm/reports/export.csv").text
+    assert "Валовая прибыль;Частичный расчёт;;100.00" in csv
+    assert "Реализация без данных о закупке;Строк операций без закупки: 2;;45.00" in csv
+
+
+def test_report_profit_with_no_sales_or_only_unknown_costs(crm):
+    assert "Валовая прибыль;Нет продаж и возвратов;;0.00" in crm.get("/crm/reports/export.csv").text
+    oid = make_order(crm)
+    assert line(crm, oid, qty=1, price=17, cost=0).status_code == 200
+    assert save(crm, oid, status="done").status_code == 200
+    html = crm.get("/crm/reports").text
+    assert "<strong>—</strong>" in html and "Нет данных о закупке" in html
+    csv = crm.get("/crm/reports/export.csv").text
+    assert "Валовая прибыль;Нет данных о закупке;;\r\n" in csv
+    assert "Реализация без данных о закупке;Строк операций без закупки: 1;;17.00" in csv
+
+
+def test_only_linked_receipt_restores_old_sale_return_and_reversal(crm, db_sessionmaker):
+    oid = make_order(crm)
+    assert line(crm, oid, qty=2, price=100, cost=0).status_code == 200
+    assert receipt(crm, qty=2, cost=37).status_code == 200
+    assert save(crm, oid, status="done").status_code == 200
+    assert post(crm, f"/orders/{oid}/return", {"reason": "Возврат", "qty_1": 1}).status_code == 200
+    page = "/crm/returns/1"
+    assert post(crm, page, {"status": "approved"}).status_code == 200
+    assert post(crm, page + "/receive", {"qty_1": 1, "version": 0}).status_code == 200
+    assert post(crm, page + "/credits/1/reverse", {"reason": "Ошибка"}).status_code == 200
+    assert "Нет данных о закупке" in crm.get("/crm/reports").text
+
+    link = f"/crm/orders/{oid}/lines/1/receipt"
+    assert post(crm, link, {"version": version(crm, oid), "movement_id": 1}).status_code == 200
+
+    async def separate_days(s):
+        (await s.get(OrderMeta, oid)).completed_at = datetime(2026, 11, 1, 12, tzinfo=UTC)
+        for credit in await s.scalars(select(ReturnCredit)):
+            assert credit.cost == 0
+            credit.created_at = datetime(2026, 11, 1 + credit.id, 12, tzinfo=UTC)
+        await s.commit()
+
+    query(db_sessionmaker, separate_days)
+    for day, expected in [(1, "126.00"), (2, "-63.00"), (3, "63.00")]:
+        date = f"2026-11-{day:02d}"
+        csv = crm.get("/crm/reports/export.csv", params={"from": date, "to": date}).text
+        assert f"Валовая прибыль;По всем строкам;;{expected}" in csv
+
+
+def test_stock_profit_allocates_exact_cost_across_mixed_returns_and_periods(crm, db_sessionmaker):
+    oid = make_order(crm)
+    assert line(crm, oid, qty=1, price=100, warehouse_id=1).status_code == 200
+    assert line(crm, oid, qty=2, price=100, warehouse_id=1).status_code == 200
+    assert receipt(crm, qty=1, cost="0.01").status_code == 200
+    assert receipt(crm, qty=2, cost="0.02").status_code == 200
+    assert save(crm, oid, status="done").status_code == 200
+    assert (
+        post(
+            crm,
+            f"/orders/{oid}/return",
+            {
+                "reason": "Возврат",
+                "qty_1": 1,
+                "qty_2": 2,
+            },
+        ).status_code
+        == 200
+    )
+    page = "/crm/returns/1"
+    assert post(crm, page, {"status": "approved"}).status_code == 200
+    assert post(crm, page + "/receive", {"qty_1": 1, "version": 0}).status_code == 200
+    for v in (1, 2):
+        assert (
+            post(crm, page + "/receive", {"qty_2": 1, "version": v, "restock": "yes"}).status_code
+            == 200
+        )
+    assert post(crm, page + "/credits/1/reverse", {"reason": "Ошибка"}).status_code == 200
+    assert post(crm, page + "/receive", {"qty_1": 1, "version": 4}).status_code == 200
+
+    async def separate_days(s):
+        (await s.get(OrderMeta, oid)).completed_at = datetime(2026, 11, 1, 12, tzinfo=UTC)
+        for credit in await s.scalars(select(ReturnCredit)):
+            credit.created_at = datetime(2026, 11, 1 + credit.id, 12, tzinfo=UTC)
+        await s.commit()
+
+    query(db_sessionmaker, separate_days)
+    # Списано 0,05. По дням возвращены 0,02 / 0,02 / 0,01.
+    # Четвёртое событие сторнирует именно первые 0,02.
+    for day, expected in enumerate(["299.95", "-99.98", "-99.98", "-99.99", "99.98", "-99.98"], 1):
+        date = f"2026-11-{day:02d}"
+        csv = crm.get("/crm/reports/export.csv", params={"from": date, "to": date}).text
+        assert f"Валовая прибыль;По всем строкам;;{expected}" in csv
+    csv = crm.get("/crm/reports/export.csv?from=2026-11-01&to=2026-11-06").text
+    assert "Валовая прибыль;По всем строкам;;0.00" in csv
+
+
 def test_return_to_stock_restores_fractional_issue_value(crm, db_sessionmaker):
     oid = make_order(crm)
     assert line(crm, oid, qty="3", warehouse_id="1").status_code == 200
     assert receipt(crm, qty=1, cost="0.01").status_code == 200
     assert receipt(crm, qty=2, cost="0.02").status_code == 200
     assert save(crm, oid, status="done").status_code == 200
+    assert "<strong>299.98 ₽</strong>" in crm.get("/crm/reports").text
     assert (
         post(crm, f"/orders/{oid}/return", {"reason": "Полный возврат", "qty_1": 3}).status_code
         == 200

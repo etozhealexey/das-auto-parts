@@ -350,3 +350,81 @@ def test_crm_preserves_original_receipt_after_refund_without_instruction_to_clos
     assert "Платёж Т-Банка №123456789" in page and "Чек предоплаты." in page
     assert "При передаче товара оформите чек зачёта предоплаты." not in page
     assert "Сверьте возврат или отмену по этому платежу с данными кассы." in page
+
+
+def test_legacy_attempt_recovers_after_bank_deadline_without_duplicate_charge(
+    client, receipt_choice, monkeypatch, db_sessionmaker
+):
+    from app.services.tbank import TBankClient, TBankError
+
+    ordinary_order(client, accept_at_checkout=True)
+    inits = []
+    calls = []
+    expired = False
+    form_url = "https://pay.tbank-online.com/new/unit-test"
+
+    async def bank_response(self, method, fields):
+        calls.append(method)
+        if method == "Init":
+            inits.append(fields)
+            if len(inits) == 1:
+                # The older gateway discarded the successful Init response before saving its ID.
+                raise TBankError("Не удалось сохранить ответ Init")
+            assert fields["OrderId"] != inits[0]["OrderId"]
+            return {
+                "TerminalKey": self.terminal_key,
+                "OrderId": fields["OrderId"],
+                "PaymentId": "200",
+                "Status": "NEW",
+                "Amount": fields["Amount"],
+                "Success": True,
+                "ErrorCode": "0",
+                "PaymentURL": form_url,
+            }
+        original = inits[0]
+        if method == "CheckOrder":
+            assert fields["OrderId"] == original["OrderId"]
+            return {
+                "TerminalKey": self.terminal_key,
+                "OrderId": fields["OrderId"],
+                "Success": True,
+                "ErrorCode": "0",
+                "Payments": [{"PaymentId": "100", "Status": "NEW", "Success": "true"}],
+            }
+        assert method == "GetState" and fields["PaymentId"] == "100"
+        return {
+            "TerminalKey": self.terminal_key,
+            "OrderId": original["OrderId"],
+            "PaymentId": "100",
+            "Status": "DEADLINE_EXPIRED" if expired else "NEW",
+            "Success": True,
+            "ErrorCode": "0",
+            "Amount": original["Amount"],
+        }
+
+    monkeypatch.setattr(TBankClient, "_post", bank_response)
+    choice = choice_on_page(client, "Оплатить")
+    assert begin(client, choice) == "/orders/1?payment_issue=start"
+    refresh = "/orders/1/payments/tbank/refresh"
+    page = shop_post(client, refresh).text
+    assert "Ссылка на форму недоступна" in page and START not in page
+    assert begin(client, choice) != form_url and len(inits) == 1
+    expired = True
+    assert shop_post(client, refresh, follow_redirects=False).headers["location"] == "/orders/1"
+    assert begin(client, choice_on_page(client, "Оплатить")) == form_url
+    assert begin(client, choice_on_page(client, "Продолжить оплату")) == form_url
+    assert calls == ["Init", "CheckOrder", "GetState", "GetState", "Init"]
+    assert inits[0]["Receipt"] == inits[1]["Receipt"]
+
+    async def verify():
+        async with db_sessionmaker() as session:
+            attempts = (
+                await session.scalars(select(LivePaymentAttempt).order_by(LivePaymentAttempt.id))
+            ).all()
+            assert [(a.status, a.payment_id, a.payment_url) for a in attempts] == [
+                ("DEADLINE_EXPIRED", "100", None),
+                ("NEW", "200", form_url),
+            ]
+            assert list(await session.scalars(select(Payment.id))) == []
+
+    asyncio.run(verify())

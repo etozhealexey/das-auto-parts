@@ -12,6 +12,7 @@ from crm.common import audit, check_version, document_quantities, rounded, text
 from crm.finance import guard_charge_reduction
 from crm.inventory import document, move_stock
 from crm.models import OrderLineMeta, ReturnCredit, StockDocument, StockMovement
+from crm.purchase_costs import receipt_costs_for_items
 
 
 async def history(session, return_id):
@@ -89,6 +90,9 @@ async def receive(session, user, return_id, data):
     await guard_charge_reduction(
         session, request.customer_id, sum(line.item.price * qty for line, qty in received)
     )
+    receipt_costs = await receipt_costs_for_items(
+        session, [line.order_item_id for line, _ in received if not line.item.supplier_price]
+    )
     movements = []
     for line, qty in received:
         if qty + accepted[line.id] > line.qty:
@@ -97,7 +101,7 @@ async def receive(session, user, return_id, data):
             return_line_id=line.id,
             qty=qty,
             price=line.item.price,
-            cost=line.item.supplier_price,
+            cost=line.item.supplier_price or receipt_costs.get(line.order_item_id, 0),
             actor_id=user.id,
         )
         session.add(credit)

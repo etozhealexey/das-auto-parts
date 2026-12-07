@@ -13,6 +13,7 @@ from crm.common import STATUS, audit, check_version, integer, money, rounded, te
 from crm.finance import guard_charge_reduction
 from crm.inventory import document, move_stock
 from crm.models import OrderLineMeta, OrderMeta, Product
+from crm.purchase_costs import validate_sale_receipts
 
 
 def code_key(value):
@@ -107,7 +108,7 @@ async def product_for(session, data):
         brand_key=brand.upper(),
         name=text(data, "name", 300, True),
         price=money(data.get("price", 0)),
-        cost=money(data.get("cost", 0)),
+        cost=money(data.get("cost") or 0),
     )
     session.add(product)
     await session.flush()
@@ -210,6 +211,7 @@ async def save_order(session, user, order, meta, data):
                 .order_by(OrderLineMeta.warehouse_id, OrderLineMeta.product_id)
             )
         ).all()
+        await validate_sale_receipts(session, lines)
         docs = {}
         items = {i.id: i for i in order.items}
         for line in lines:
@@ -252,7 +254,7 @@ async def add_line(session, user, order, meta, data):
     product = await product_for(session, data)
     qty = integer(data.get("qty"), 1, 100000)
     price = money(data.get("price", product.price))
-    cost = money(data.get("cost", product.cost))
+    cost = money(data.get("cost", product.cost) or 0)
     warehouse = integer(data["warehouse_id"]) if data.get("warehouse_id") else None
     if warehouse:
         from crm.models import Warehouse
@@ -301,7 +303,10 @@ async def edit_line(session, user, order, meta, item_id, data):
             item.qty = integer(data.get("qty"), 1, 100000)
         if action in ("prices", "save"):
             line.base_price = money(data.get("price"))
-            item.supplier_price = money(data.get("cost"))
+            cost = money(data.get("cost"))
+            if cost != item.supplier_price:
+                line.cost_receipt_movement_id = None
+                item.supplier_price = cost
     else:
         raise HTTPException(422, "Неизвестное действие с позицией")
     await session.flush()
