@@ -8,6 +8,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from pydantic import SecretStr
 from sqlalchemy import func, select
 
 from app.config import get_settings
@@ -335,7 +336,11 @@ async def test_refresh_loop_returns_when_disabled(settings, monkeypatch):
     await asyncio.wait_for(importer.refresh_loop(asyncio.Event()), timeout=1)
 
 
-async def test_refresh_loop_runs_import_after_delay(settings, monkeypatch):
+@pytest.mark.parametrize("price_source", ["url", "mail"])
+async def test_refresh_loop_runs_import_after_delay(settings, monkeypatch, price_source):
+    monkeypatch.setattr(settings, "price_list_source", price_source)
+    if price_source == "mail":
+        monkeypatch.setattr(settings, "price_list_url", "")
     calls: list[int] = []
     stop = asyncio.Event()
 
@@ -352,6 +357,22 @@ async def test_refresh_loop_runs_import_after_delay(settings, monkeypatch):
     monkeypatch.setattr(importer, "run_import", fake_run_import)
     await asyncio.wait_for(importer.refresh_loop(stop), timeout=2)
     assert calls == [1, 1]
+
+
+async def test_refresh_loop_drains_mail_backlog(mail_settings, monkeypatch):
+    stop = asyncio.Event()
+    calls = []
+
+    async def process():
+        calls.append(True)
+        if len(calls) == 2:
+            stop.set()
+        return PriceListImport(status="skipped", etag="imap:1:101")
+
+    monkeypatch.setattr(importer, "run_import", process)
+    monkeypatch.setattr(importer, "FIRST_CHECK_DELAY", 0.01)
+    await asyncio.wait_for(importer.refresh_loop(stop), timeout=1)
+    assert len(calls) == 2
 
 
 async def test_refresh_loop_stops_before_first_check(settings, monkeypatch):
@@ -467,3 +488,122 @@ async def test_plain_remote_csv_uses_public_file_name(db_sessionmaker, settings,
     assert record.status == "done"
     assert record.file_name == "pricelist.csv"
     assert "private-account-name" not in record.source
+
+
+@pytest.fixture
+def mail_settings(settings, monkeypatch):
+    monkeypatch.setattr(settings, "price_list_source", "mail")
+    monkeypatch.setattr(settings, "price_list_mail_user", "shop@example.test")
+    monkeypatch.setattr(settings, "price_list_mail_sender", "prices@supplier.test")
+    monkeypatch.setattr(settings, "price_list_mail_password", SecretStr("private-test-value"))
+    return settings
+
+
+async def test_mail_import_preserves_snapshot_and_checkpoint(
+    db_sessionmaker, mail_settings, monkeypatch, zip_path, caplog
+):
+    from app.services.pricelist.mailbox import MailboxError, MailPrice
+
+    messages = [
+        MailPrice(
+            content=zip_bytes(), file_name="pricelist_2026-10-28_12-00-00.zip", etag="imap:1:101"
+        ),
+        MailboxError("Почта временно недоступна"),
+        MailPrice(
+            content=zip_bytes(), file_name="pricelist_2026-10-26_12-00-00.zip", etag="imap:1:102"
+        ),
+        None,
+    ]
+    previous = []
+
+    def fetch(**kwargs):
+        previous.append(kwargs["previous"])
+        result = messages.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(importer, "fetch_mail_price_list", fetch)
+    first = await run_import(db_sessionmaker)
+    assert first.status == "done"
+    assert first.file_name == "pricelist_2026-10-28_12-00-00.csv"
+    first_keys = await item_keys(db_sessionmaker)
+    assert len(first_keys) == ROWS_UNIQUE
+    failed = await run_import(db_sessionmaker)
+    assert failed.status == "failed"
+    assert await item_keys(db_sessionmaker) == first_keys
+    manual = await run_import(db_sessionmaker, source=zip_path)
+    assert manual.status == "done"
+    await run_import(db_sessionmaker, force=True)
+    assert await run_import(db_sessionmaker) is None
+    assert [row.id for row in await imports(db_sessionmaker) if row.status == "done"] == [
+        first.id,
+        manual.id,
+    ]
+    assert previous == [None, "imap:1:101", "imap:1:101", "imap:1:102"]
+    assert await item_keys(db_sessionmaker) == first_keys
+    for secret in ("shop@example.test", "prices@supplier.test", "private-test-value", "0000000000"):
+        assert secret not in first.source + first.file_name + caplog.text
+
+
+async def test_invalid_csv_advances_mail_cursor_but_db_failure_retries(
+    db_sessionmaker, mail_settings, monkeypatch
+):
+    from app.services.pricelist.mailbox import MailPrice
+
+    previous = []
+
+    def fetch(**kwargs):
+        previous.append(kwargs["previous"])
+        if kwargs["previous"] is None:
+            return MailPrice(
+                content=b"bad csv", file_name="pricelist_2026-10-28_12-00-00.csv", etag="imap:1:20"
+            )
+        return MailPrice(
+            content=zip_bytes(), file_name="pricelist_2026-10-29_12-00-00.zip", etag="imap:1:21"
+        )
+
+    monkeypatch.setattr(importer, "fetch_mail_price_list", fetch)
+    bad = await run_import(db_sessionmaker)
+    assert bad.status == "failed" and bad.etag == "imap:1:20"
+    with monkeypatch.context() as patch:
+
+        async def db_failure(*args, **kwargs):
+            raise RuntimeError("db offline")
+
+        patch.setattr(importer, "replace_items", db_failure)
+        retry = await run_import(db_sessionmaker)
+    assert retry.status == "failed" and retry.etag is None
+    good = await run_import(db_sessionmaker)
+    assert good.status == "done"
+    assert previous == [None, "imap:1:20", "imap:1:20"]
+
+
+async def test_first_mail_cannot_roll_back_http_catalog(
+    db_sessionmaker, mail_settings, monkeypatch
+):
+    from app.services.pricelist.mailbox import MailPrice
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mail_settings, "price_list_source", "url")
+        previous = await run_import(db_sessionmaker, transport=PriceServer().transport)
+    assert previous.status == "done"
+    old = MailPrice(
+        content=zip_bytes(), file_name="pricelist_2026-10-25_12-00-00.zip", etag="imap:1:100"
+    )
+    monkeypatch.setattr(importer, "fetch_mail_price_list", lambda **kwargs: old)
+
+    stale = await run_import(db_sessionmaker)
+    assert stale.status == "skipped"
+    assert await count_items(db_sessionmaker, import_id=previous.id) == ROWS_UNIQUE
+
+
+async def test_mail_misconfiguration_does_not_fetch_url(
+    db_sessionmaker, mail_settings, monkeypatch
+):
+    monkeypatch.setattr(mail_settings, "price_list_mail_password", SecretStr(""))
+    server = PriceServer()
+    record = await run_import(db_sessionmaker, transport=server.transport)
+    assert record.status == "failed"
+    assert "PRICE_LIST_MAIL_PASSWORD" in record.message
+    assert not server.requests

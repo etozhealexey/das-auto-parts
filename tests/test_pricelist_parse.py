@@ -149,6 +149,20 @@ def test_extract_csv_from_zip_with_folder_and_no_csv():
         extract_csv(buffer.getvalue(), "p.zip")
 
 
+@pytest.mark.parametrize("compression", [zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA])
+def test_damaged_compressed_csv_is_a_permanent_format_error(compression):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=compression) as archive:
+        archive.writestr("price.csv", csv_bytes())
+        compressed_size = archive.getinfo("price.csv").compress_size
+    # Центральный каталог и имя файла целы, повреждены только сжатые данные.
+    contents = bytearray(buffer.getvalue())
+    start = contents.index(b"price.csv") + len(b"price.csv")
+    contents[start : start + compressed_size] = b"\xff" * compressed_size
+    with pytest.raises(PriceListError, match="распаковать ZIP"):
+        extract_csv(contents, "price.zip")
+
+
 def test_extract_csv_plain_with_bom():
     name, text = extract_csv(csv_bytes(bom=True), "price.csv")
     assert name == "price.csv"

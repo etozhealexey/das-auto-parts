@@ -1,10 +1,6 @@
 """Регистрация, вход и выход."""
 
-import asyncio
-from concurrent.futures import ThreadPoolExecutor
-from threading import BoundedSemaphore
-
-from fastapi import APIRouter, Depends, Form, HTTPException, Request
+from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -15,6 +11,7 @@ from app.db import get_session
 from app.deps import (
     get_cart_token,
     get_current_customer,
+    lock_login_customer,
     login_customer,
     logout_customer,
     safe_next,
@@ -22,25 +19,12 @@ from app.deps import (
 from app.models import Customer
 from app.rate_limit import RateLimit
 from app.services import auth as auth_service
+from app.services.auth import password_work
 from app.services.cart import attach_manager_defaults, merge_cart_on_login
 from app.templating import templates
 
 router = APIRouter()
 auth_attempts = RateLimit(10, 60)
-_password_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="password")
-_password_slots = BoundedSemaphore(4)  # два вычисления и до двух ожидающих запросов
-
-
-async def password_work(function, *args):
-    if not _password_slots.acquire(blocking=False):
-        raise HTTPException(429, "Сервис входа занят. Повторите позже.", headers={"Retry-After": "1"})
-    try:
-        future = _password_pool.submit(function, *args)
-    except RuntimeError:
-        _password_slots.release()
-        raise
-    future.add_done_callback(lambda _: _password_slots.release())
-    return await asyncio.wrap_future(future)
 
 
 async def check_auth_form(request: Request):
@@ -48,9 +32,12 @@ async def check_auth_form(request: Request):
     auth_attempts.check(request)
 
 
-async def finish_login(request, session, customer):
+async def finish_login(request, session, customer) -> bool:
+    if not await lock_login_customer(session, customer):
+        return False
     await merge_cart_on_login(session, customer, request.session.get("cart_token"))
     await login_customer(request, customer, session)
+    return True
 
 
 def render(request: Request, template: str, status_code: int = 200, **context):
@@ -111,7 +98,8 @@ async def register(
         errors["email"] = "Клиент с таким e-mail уже зарегистрирован"
         return invalid()
     await attach_manager_defaults(session, customer)
-    await finish_login(request, session, customer)
+    if not await finish_login(request, session, customer):
+        return RedirectResponse("/login", status_code=303)
     return RedirectResponse(safe_next(next), status_code=303)
 
 
@@ -132,15 +120,16 @@ async def login(
 ):
     normalized_email = auth_service.normalize_email(email)
     customer = await session.scalar(select(Customer).where(Customer.email == normalized_email))
-    if customer is None or not customer.is_active or not await password_work(
-        auth_service.verify_password, password, customer.password_hash
+    if (
+        customer is not None and customer.is_active
+        and await password_work(auth_service.verify_password, password, customer.password_hash)
+        and await finish_login(request, session, customer)
     ):
-        return render(
-            request, "auth/login.html", active=None, customer=None,
-            error="Неверный e-mail или пароль", email=email, next=safe_next(next), status_code=401,
-        )
-    await finish_login(request, session, customer)
-    return RedirectResponse(safe_next(next), status_code=303)
+        return RedirectResponse(safe_next(next), status_code=303)
+    return render(
+        request, "auth/login.html", active=None, customer=None,
+        error="Неверный e-mail или пароль", email=email, next=safe_next(next), status_code=401,
+    )
 
 
 @router.post("/logout", dependencies=[Depends(require_csrf)])

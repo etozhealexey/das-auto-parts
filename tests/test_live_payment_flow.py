@@ -2,11 +2,13 @@
 
 import asyncio
 import re
+from decimal import Decimal
 
 import pytest
 from sqlalchemy import select
 
 from app.models import LivePaymentAttempt, Order, Payment
+from crm.models import CashAccount, CashEntry
 from tests import test_cart_flow as cart
 from tests.helpers import shop_post
 from tests.test_acquiring_flow import signed_notification
@@ -101,6 +103,38 @@ def test_existing_order_becomes_payable_and_signed_confirmation_closes_button(
     assert "Оплата подтверждена" in detail.text
     assert start not in detail.text
     assert "/orders/1/return" in detail.text
+
+
+async def test_missing_bank_account_rolls_back_confirmation_and_allows_retry(
+    client, live_bank, db_sessionmaker
+):
+    ordinary_order(client)
+    assert begin(client) == FORM
+    (fields,) = live_bank
+    event = signed_notification(fields["OrderId"], TerminalKey="UNITLIVE", Amount=fields["Amount"])
+    webhook = "/payments/tbank/notification"
+    async with db_sessionmaker() as session:
+        await session.delete(await session.get(CashAccount, 3))
+        await session.commit()
+
+    assert client.post(webhook, json=event).status_code == 503
+    async with db_sessionmaker() as session:
+        attempt = (await session.scalars(select(LivePaymentAttempt))).one()
+        assert attempt.status == "NEW" and attempt.booked_payment_id is None
+        assert await session.scalar(select(Payment.id)) is None
+        assert await session.scalar(select(CashEntry.id)) is None
+        assert (await session.get(CashAccount, 2)).balance == 0
+        session.add(CashAccount(id=3, name="Банк", balance=0))
+        await session.commit()
+
+    for _ in range(2):
+        assert client.post(webhook, json=event).text == "OK"
+    async with db_sessionmaker() as session:
+        entry = (await session.scalars(select(CashEntry))).one()
+        assert entry.account_id == 3
+        assert entry.payment_id == (await session.scalars(select(Payment.id))).one()
+        assert (await session.get(CashAccount, 3)).balance == Decimal(fields["Amount"]) / 100
+        assert (await session.get(CashAccount, 2)).balance == 0
 
 
 def test_customer_cannot_pay_another_customers_order(client, live_bank):
@@ -428,3 +462,24 @@ def test_legacy_attempt_recovers_after_bank_deadline_without_duplicate_charge(
             assert list(await session.scalars(select(Payment.id))) == []
 
     asyncio.run(verify())
+
+
+async def test_cash_order_has_no_receipt_confirmation_or_direct_bank_start(
+    client, receipt_choice, db_sessionmaker
+):
+    ordinary_order(client)
+    stale_choice = choice_on_page(client, CONFIRM, CONSENT)
+    async with db_sessionmaker() as session:
+        order = await session.get(Order, 1)
+        order.payment_method = "cash_on_delivery"
+        await session.commit()
+
+    consent = client.get(CONSENT, follow_redirects=False)
+    assert consent.status_code == 303 and consent.headers["location"] == "/orders/1"
+    for choice in (None, stale_choice):
+        assert begin(client, choice).startswith("/orders/1")
+    assert not receipt_choice
+    async with db_sessionmaker() as session:
+        assert await session.scalar(select(LivePaymentAttempt.id)) is None
+        order = await session.get(Order, 1)
+        assert not order.receipt_consented_at

@@ -47,7 +47,7 @@
     <div class="panel cart-summary">
       <div class="summary-row"><span>Позиций</span><b>{{ items|length }}</b></div>
       <div class="summary-row total"><span>Итого</span><b>{{ total|money }}</b></div>
-      <p class="muted">Сроки указаны с учётом доставки на наш склад. Оплата по счёту после подтверждения менеджером.</p>
+      <p class="muted">Сроки указаны с учётом доставки на наш склад.</p>
       <a class="btn" href="/checkout" style="width:100%;justify-content:center;">Оформить заказ</a>
       {% if not customer %}<p class="muted" style="margin-bottom:0;">Для оформления нужно <a class="link" href="/login?next=%2Fcheckout">войти</a> или <a class="link" href="/register?next=%2Fcheckout">зарегистрироваться</a>. Корзина сохранится.</p>{% endif %}
     </div>

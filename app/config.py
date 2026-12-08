@@ -1,4 +1,6 @@
 import re
+from email import policy
+from email.errors import HeaderParseError, NonASCIILocalPartDefect
 from functools import lru_cache
 from ipaddress import ip_address
 from typing import Literal
@@ -36,6 +38,21 @@ def _integration_url(value: str, *, origin: bool, allow_loopback: bool = False) 
     return public and url.scheme == "https" and port in (None, 443) and bool(url.path.strip("/"))
 
 
+def is_single_mailbox(value: str) -> bool:
+    if len(value) > 254 or not value.isprintable() or value.count("@") != 1:
+        return False
+    try:
+        header = policy.default.header_factory("To", value)
+    except (HeaderParseError, ValueError, IndexError, RecursionError):
+        return False
+    # SMTPUTF8 поддерживает адреса с международной локальной частью.
+    return (
+        len(header.addresses) == 1
+        and header.addresses[0].addr_spec == value
+        and all(isinstance(defect, NonASCIILocalPartDefect) for defect in header.defects)
+    )
+
+
 def receipt_allows_status(method: str | None, order_status: str) -> bool:
     if method in {"full_prepayment", "full_payment_on_consent"}:
         return order_status in {"new", "confirmed"}
@@ -71,6 +88,15 @@ class Settings(BaseSettings):
     price_markup_percent: float = 15.0  # наценка к цене поставщика, %
     delivery_extra_days: int = 1  # сдвиг сроков поставки относительно поставщика, дней
 
+    password_reset_enabled: bool = False
+    password_reset_public_origin: str = ""
+    password_reset_smtp_host: str = ""
+    password_reset_smtp_port: int = Field(default=465, ge=1, le=65535)
+    password_reset_smtp_security: Literal["ssl", "starttls"] = "ssl"
+    password_reset_smtp_user: str = Field(default="", repr=False)
+    password_reset_smtp_password: SecretStr = SecretStr("")
+    password_reset_from_email: str = ""
+
     telegram_order_notifications_enabled: bool = False
     telegram_bot_token: SecretStr = SecretStr("")
     telegram_chat_id: str = Field(default="", repr=False)
@@ -97,7 +123,11 @@ class Settings(BaseSettings):
     ] = ""
 
     # Прайс-лист склада autoeuro (ZIP с CSV) для каталога по брендам и категориям.
-    # Ссылка выдаётся в кабинете autoeuro → Настройки → Прайс-лист; пусто — импорт выключен
+    price_list_source: Literal["url", "mail"] = "url"
+    price_list_mail_user: str = ""
+    price_list_mail_password: SecretStr = SecretStr("")
+    price_list_mail_sender: str = ""
+    price_list_mail_warehouse_code: str = "Sankt-Peterburg_CS"
     price_list_url: str = ""
     price_list_refresh_minutes: int = 30  # как часто проверять, не обновился ли файл
     price_list_warehouse: str = "Санкт-Петербург ЦС"  # отображаемое имя склада из прайса
@@ -179,6 +209,34 @@ class Settings(BaseSettings):
                 )
             if not self.tbank_receipt_mode:
                 raise ValueError("Укажите способ фискализации TBANK_RECEIPT_MODE")
+        return self
+
+    @model_validator(mode="after")
+    def password_reset_configuration(self):
+        if not self.password_reset_enabled:
+            return self
+        if not (
+            self.password_reset_smtp_host.strip()
+            and self.password_reset_smtp_user.strip()
+            and self.password_reset_smtp_password.get_secret_value().strip()
+            and is_single_mailbox(self.password_reset_from_email)
+        ):
+            raise ValueError(
+                "Для восстановления пароля укажите SMTP-сервер, логин, пароль и email отправителя"
+            )
+        if not _integration_url(
+            self.password_reset_public_origin, origin=True, allow_loopback=self.app_env == "local"
+        ):
+            raise ValueError(
+                "PASSWORD_RESET_PUBLIC_ORIGIN должен быть HTTPS origin магазина или локальным адресом в APP_ENV=local"
+            )
+        if self.app_env == "production":
+            host = urlsplit(self.password_reset_public_origin).hostname
+            if not any(
+                host == allowed or (allowed.startswith("*.") and host.endswith(allowed[1:]))
+                for allowed in self.allowed_hosts
+            ):
+                raise ValueError("Хост PASSWORD_RESET_PUBLIC_ORIGIN должен входить в ALLOWED_HOSTS")
         return self
 
     @model_validator(mode="after")

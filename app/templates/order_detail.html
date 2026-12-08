@@ -26,6 +26,9 @@
     <div class="panel cart-summary">
       <div class="summary-row"><span>Дата</span><b>{{ order.created_at|date('%d.%m.%Y %H:%M') }}</b></div>
       <div class="summary-row"><span>Получение</span><b>{{ 'Самовывоз' if order.delivery_method == 'pickup' else 'Доставка' }}</b></div>
+      {% if order.payment_method_label %}
+      <div class="summary-row"><span>Способ оплаты</span><b>{{ order.payment_method_label }}</b></div>
+      {% endif %}
       {% if order.address %}<div class="summary-row"><span>Адрес</span><b>{{ order.address }}</b></div>{% endif %}
       <div class="summary-row"><span>Контакт</span><b>{{ order.contact_name }}, {{ order.phone }}</b></div>
       {% if order.comment %}<div class="summary-row"><span>Комментарий</span><b>{{ order.comment }}</b></div>{% endif %}

@@ -5,6 +5,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
+from enum import StrEnum
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import (
@@ -13,6 +14,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    Enum,
     ForeignKey,
     Index,
     Integer,
@@ -93,6 +95,8 @@ class Customer(Base):
     initials: Mapped[str] = mapped_column(String(4))
     email: Mapped[str | None] = mapped_column(String(200), unique=True)
     password_hash: Mapped[str | None] = mapped_column(String(300))
+    reset_token_hash: Mapped[str | None] = mapped_column(String(64), unique=True, index=True)
+    reset_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     inn: Mapped[str | None] = mapped_column(String(12))
     contact_name: Mapped[str | None] = mapped_column(String(150))
     phone: Mapped[str | None] = mapped_column(String(50))
@@ -153,6 +157,18 @@ class Estimate(Base):
     vehicle: Mapped[Vehicle | None] = relationship()
 
 
+class PaymentMethod(StrEnum):
+    ONLINE_CARD = "online_card"
+    CASH_ON_DELIVERY = "cash_on_delivery"
+
+    @property
+    def label(self) -> str:
+        return {
+            PaymentMethod.ONLINE_CARD: "Онлайн картой",
+            PaymentMethod.CASH_ON_DELIVERY: "Наличными при получении",
+        }[self]
+
+
 class Order(Base):
     __tablename__ = "orders"
 
@@ -163,6 +179,17 @@ class Order(Base):
         String(30), default="new"
     )  # new | confirmed | shipped | done | cancelled
     total: Mapped[float] = mapped_column(Numeric(12, 2), default=0)
+    # NULL — заказ без явного выбора покупателя (в том числе до миграции и из CRM).
+    payment_method: Mapped[PaymentMethod | None] = mapped_column(
+        Enum(
+            PaymentMethod,
+            values_callable=lambda methods: [method.value for method in methods],
+            native_enum=False,
+            create_constraint=True,
+            name="ck_orders_payment_method",
+            length=20,
+        )
+    )
     delivery_method: Mapped[str] = mapped_column(
         String(20), default="delivery", server_default="delivery"
     )
@@ -191,6 +218,10 @@ class Order(Base):
     items: Mapped[list["OrderItem"]] = relationship(
         back_populates="order", cascade="all, delete-orphan", order_by="OrderItem.id"
     )
+
+    @property
+    def payment_method_label(self) -> str | None:
+        return PaymentMethod(self.payment_method).label if self.payment_method is not None else None
 
 
 class TelegramOrderNotification(Base):
@@ -392,8 +423,8 @@ class PriceListImport(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    status: Mapped[str] = mapped_column(String(20), default="running")  # running | done | failed
-    source: Mapped[str] = mapped_column(String(300))  # хост и хеш URL либо имя локального файла
+    status: Mapped[str] = mapped_column(String(20), default="running")  # running | done | skipped | failed
+    source: Mapped[str] = mapped_column(String(300))  # идентификатор источника либо имя локального файла
     etag: Mapped[str | None] = mapped_column(String(120))
     last_modified: Mapped[str | None] = mapped_column(String(80))
     file_name: Mapped[str | None] = mapped_column(String(200))

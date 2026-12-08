@@ -36,20 +36,22 @@
         <span class="field-label">Комментарий к заказу</span>
         <textarea name="comment" rows="3">{{ values.comment }}</textarea>
       </label>
-      {% if settings.tbank_demo_enabled %}
-      <h3 class="form-title" id="payment-title">Способ оформления</h3>
-      <div class="radio-row" role="radiogroup" aria-labelledby="payment-title">
-        <label class="radio"><input type="radio" name="payment_method" value="standard"{% if values.payment_method != 'tbank_demo' %} checked{% endif %}> Обычный заказ</label>
-        <label class="radio"><input type="radio" name="payment_method" value="tbank_demo"{% if values.payment_method == 'tbank_demo' %} checked{% endif %}> Тестовая оплата картой через Т-Банк</label>
-        <small class="muted">Для тестового заказа используйте тестовую карту. Деньги не списываются, товар не отправляется.</small>
+      <h3 class="form-title" id="payment-title">Способ оплаты</h3>
+      <div class="radio-row checkout-payment-options" role="radiogroup" aria-labelledby="payment-title">
+        {% set chosen = values.payment_method|default('standard') %}
+        {% for method, label in payment_options.items() %}
+        <label class="radio">
+          <input type="radio" name="payment_method" value="{{ method }}"{% if chosen == method or (chosen == 'standard' and loop.first) %} checked{% endif %} required{% if receipt_consent_version and method == 'online_card' %} aria-describedby="receipt-terms"{% endif %}>
+          <span>{{ label }}
+            {% if receipt_consent_version and method == 'online_card' %}<small id="receipt-terms" class="muted">{{ receipt_consent_text }}</small>{% endif %}
+            {% if method == 'tbank_demo' %}<small class="muted">Для тестового заказа используйте тестовую карту. Деньги не списываются, товар не отправляется.</small>{% endif %}
+          </span>
+        </label>
+        {% endfor %}
       </div>
-      {% endif %}
       {% if errors.get('payment_method') %}<p class="field-error" role="alert">{{ errors.payment_method }}</p>{% endif %}
-      {% if receipt_consent_version %}
-      <p class="muted" id="receipt-terms">{{ receipt_consent_text }}</p>
-      {% endif %}
       <div class="form-actions">
-        <button class="btn" type="submit"{% if receipt_consent_version %} name="receipt_consent_version" value="{{ receipt_consent_version }}" aria-describedby="receipt-terms"{% endif %}>Подтвердить заказ</button>
+        <button class="btn" type="submit"{% if receipt_consent_version %} name="receipt_consent_version" value="{{ receipt_consent_version }}"{% endif %}>Подтвердить заказ</button>
         <a class="link" href="/cart">Вернуться в корзину</a>
       </div>
     </form>

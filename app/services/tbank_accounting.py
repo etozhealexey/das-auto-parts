@@ -4,12 +4,12 @@ from decimal import Decimal
 
 from sqlalchemy import case, func, select, update
 
-from app.models import Customer, LivePaymentAttempt, Order, Payment, ReturnRequest
+from app.models import Customer, LivePaymentAttempt, Order, Payment, PaymentMethod, ReturnRequest
 from app.services.settlements import customer_totals
 from crm.models import CashAccount, CashEntry, OrderMeta
 
-# Касса «Карта» создана штатной миграцией CRM.
-CARD_ACCOUNT_ID = 2
+# Касса «Банк» создана штатной миграцией CRM.
+BANK_ACCOUNT_ID = 3
 LIVE_PAYABLE = {"new", "confirmed", "shipped", "done"}
 DECLINED = {"REJECTED", "CANCELED", "ATTEMPTS_EXPIRED", "DEADLINE_EXPIRED", "AUTH_FAIL"}
 REFUNDED = {"PARTIAL_REFUNDED", "REFUNDED"}
@@ -48,6 +48,8 @@ async def lock_order_customer(session, order_id):
 
 
 async def unavailable_reason(session, order):
+    if order.payment_method == PaymentMethod.CASH_ON_DELIVERY:
+        return "Выбрана оплата наличными при получении"
     if order.status not in LIVE_PAYABLE:
         return "Заказ закрыт для оплаты"
     if order.supplier == "crm" or await session.scalar(
@@ -150,7 +152,7 @@ async def book_confirmed(session, order, attempt):
     account = (
         await session.scalars(
             select(CashAccount)
-            .where(CashAccount.id == CARD_ACCOUNT_ID)
+            .where(CashAccount.id == BANK_ACCOUNT_ID)
             .with_for_update()
             .execution_options(populate_existing=True)
         )

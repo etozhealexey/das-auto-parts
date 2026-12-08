@@ -3,15 +3,17 @@
 Прайс — ZIP с одним CSV (UTF-8, запятая, кавычки, заголовок). Цены в нём закупочные;
 наценка применяется при показе (services.pricing.policy). Каждый импорт целиком заменяет
 строки своего склада и оставляет запись PriceListImport со счётчиками и статусом.
-Файл на сервере перезаписывается при каждой генерации, поэтому повторные проверки идут
-условным запросом по ETag: если файл не менялся, ничего не делаем.
+Для загрузки по ссылке проверяется ETag. Для почтового источника используются UID писем
+и время формирования выгрузки.
 """
 
 import asyncio
 import csv
 import io
 import logging
+import lzma
 import zipfile
+import zlib
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
@@ -26,10 +28,11 @@ from sqlalchemy import delete, insert, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.db import SessionLocal
 from app.models import PriceListImport, PriceListItem
 from app.services.pricelist.categories import assign_category
+from app.services.pricelist.mailbox import MailboxError, MailPrice, fetch_mail_price_list
 from app.services.pricelist.slug import slugify
 from app.services.pricing.base import normalize_code
 
@@ -234,15 +237,27 @@ def extract_csv(data: bytes, file_name: str) -> tuple[str, str]:
     if len(data) > MAX_CSV_BYTES:
         raise PriceListError("Прайс превышает допустимый размер")
     if zipfile.is_zipfile(io.BytesIO(data)):
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            names = [n for n in archive.namelist() if n.lower().endswith(".csv")]
-            if not names:
-                raise PriceListError("В архиве прайса нет CSV")
-            if len(names) != 1:
-                raise PriceListError("В архиве несколько CSV: выберите прайс одного склада")
-            if archive.getinfo(names[0]).file_size > MAX_CSV_BYTES:
-                raise PriceListError("CSV превышает допустимый размер")
-            csv_name, raw = Path(names[0]).name, archive.read(names[0])
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                names = [n for n in archive.namelist() if n.lower().endswith(".csv")]
+                if not names:
+                    raise PriceListError("В архиве прайса нет CSV")
+                if len(names) != 1:
+                    raise PriceListError("В архиве несколько CSV: выберите прайс одного склада")
+                if archive.getinfo(names[0]).file_size > MAX_CSV_BYTES:
+                    raise PriceListError("CSV превышает допустимый размер")
+                csv_name, raw = Path(names[0]).name, archive.read(names[0])
+        except (
+            zipfile.BadZipFile,
+            OSError,
+            lzma.LZMAError,
+            zlib.error,
+            EOFError,
+            RuntimeError,
+            ValueError,
+        ) as exc:
+            # Данные уже в памяти. Повторное чтение того же вложения даст ту же ошибку.
+            raise PriceListError("Не удалось распаковать ZIP прайса") from exc
     else:
         csv_name, raw = file_name, data
     try:
@@ -392,6 +407,39 @@ async def _last_etag(session: AsyncSession, *, source: str, warehouse: str) -> s
     return latest.etag if latest and latest.source == source else None
 
 
+async def _read_mail(session: AsyncSession, settings: Settings, source: str) -> MailPrice | None:
+    user = settings.price_list_mail_user.strip()
+    sender = settings.price_list_mail_sender.strip()
+    password = settings.price_list_mail_password.get_secret_value()
+    if not (user and sender and password and settings.price_list_mail_warehouse_code.strip()):
+        raise MailboxError(
+            "Проверьте PRICE_LIST_MAIL_USER, PRICE_LIST_MAIL_PASSWORD, "
+            "PRICE_LIST_MAIL_SENDER и PRICE_LIST_MAIL_WAREHOUSE_CODE"
+        )
+    # У неизменяемого битого письма есть UID. Сбои сети/БД и ручной импорт курсор не меняют.
+    previous = await session.scalar(
+        select(PriceListImport.etag)
+        .where(
+            PriceListImport.source == source,
+            PriceListImport.warehouse == settings.price_list_warehouse,
+            PriceListImport.status.in_(("done", "skipped", "failed")),
+            PriceListImport.etag.is_not(None),
+        )
+        .order_by(PriceListImport.id.desc())
+        .limit(1)
+    )
+    return await asyncio.to_thread(
+        fetch_mail_price_list,
+        username=user,
+        password=password,
+        sender=sender,
+        warehouse_code=settings.price_list_mail_warehouse_code.strip(),
+        previous=previous,
+        timeout=settings.price_list_request_timeout,
+        max_bytes=MAX_DOWNLOAD_BYTES,
+    )
+
+
 def _public_source(url: str) -> str:
     """Хост и хеш полного адреса: токен может находиться и в пути, и в query."""
     parts = urlsplit(url)
@@ -405,7 +453,7 @@ async def run_import(
     source: Path | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> PriceListImport | None:
-    """Выполнить импорт: из локального файла (source) или по PRICE_LIST_URL.
+    """Выполнить импорт: из локального файла (source) или настроенного источника.
 
     None — импорт не выполнялся: выключен настройкой, файл не изменился (304) или уже идёт
     параллельный импорт. Иначе запись PriceListImport со статусом done или failed.
@@ -439,6 +487,7 @@ async def _run_import(
     settings = get_settings()
     warehouse = settings.price_list_warehouse
     etag = last_modified = None
+    from_mail = source is None and settings.price_list_source == "mail"
     if source is not None:
         public_source = file_name = source.name
         label = "локальный файл"
@@ -449,6 +498,24 @@ async def _run_import(
         except (OSError, PriceListError) as exc:
             message = str(exc) if isinstance(exc, PriceListError) else type(exc).__name__
             return await _save_failed(session, public_source, warehouse, message)
+    elif from_mail:
+        label = "Gmail"
+        channel = "\n".join(
+            (
+                settings.price_list_mail_user.strip().lower(),
+                settings.price_list_mail_sender.strip().lower(),
+                settings.price_list_mail_warehouse_code.strip(),
+            )
+        )
+        public_source = "imap.gmail.com/sha256:" + sha256(channel.encode()).hexdigest()
+        try:
+            mail = await _read_mail(session, settings, public_source)
+        except MailboxError as exc:
+            log.warning("Импорт прайса не выполнен: %s", exc)
+            return await _save_failed(session, public_source, warehouse, str(exc), etag=exc.etag)
+        if mail is None:
+            return None
+        data, file_name, etag = mail.content, mail.file_name, mail.etag
     else:
         url = settings.price_list_url
         if not url:
@@ -486,6 +553,31 @@ async def _run_import(
         file_name=file_name[:200] if source is not None else None,
         warehouse=warehouse,
     )
+    if from_mail:
+        # Почтовый адаптер извлёк дату генерации из имени CSV и убрал номер клиента.
+        record.file_name = str(Path(file_name).with_suffix(".csv"))
+        active = await session.scalar(
+            select(PriceListImport)
+            .where(PriceListImport.status == "done", PriceListImport.warehouse == warehouse)
+            .order_by(PriceListImport.id.desc())
+            .limit(1)
+        )
+        generated = record.source_updated_at
+        if generated is None:
+            return await _save_failed(
+                session, public_source, warehouse, "Нет даты формирования CSV", etag=etag
+            )
+        if active:
+            current = active.source_updated_at or active.loaded_at
+            if current and generated <= current:
+                record.status = "skipped"
+                record.finished_at = datetime.now(UTC)
+                record.message = "Дата формирования не новее действующего прайса"
+                session.add(record)
+                await session.commit()
+                await session.refresh(record)
+                return record
+
     session.add(record)
     await session.commit()
     import_id = record.id
@@ -517,7 +609,7 @@ async def _run_import(
             "Импорт прайса №%s: строк %s, импортировано %s, пропущено %s, брендов %s",
             import_id, stats.rows_total, inserted, record.rows_skipped, brands,
         )  # fmt: skip
-        if csv_name:
+        if csv_name and not from_mail:
             record.file_name = csv_name[:200]
         record.finished_at = datetime.now(UTC)
         # Каталог и успешный статус фиксируются вместе.
@@ -526,7 +618,11 @@ async def _run_import(
         await session.rollback()
         await session.refresh(record)
         record.status = "failed"
-        detail = type(exc).__name__ if isinstance(exc, SQLAlchemyError) else str(exc)
+        if from_mail and not isinstance(exc, (PriceListError, csv.Error)):
+            record.etag = None  # сбой базы или процесса: повторить именно это письмо
+        detail = str(exc)
+        if isinstance(exc, SQLAlchemyError) or (from_mail and not isinstance(exc, PriceListError)):
+            detail = type(exc).__name__
         record.message = f"{type(exc).__name__}: {detail}"[:2000]
         record.finished_at = datetime.now(UTC)
         await session.commit()
@@ -536,7 +632,7 @@ async def _run_import(
 
 
 async def _save_failed(
-    session: AsyncSession, source: str, warehouse: str, message: str
+    session: AsyncSession, source: str, warehouse: str, message: str, *, etag: str | None = None
 ) -> PriceListImport:
     now = datetime.now(UTC)
     record = PriceListImport(
@@ -544,6 +640,7 @@ async def _save_failed(
         finished_at=now,
         status="failed",
         source=source[:300],
+        etag=etag,
         warehouse=warehouse,
         message=message[:2000],
     )
@@ -560,7 +657,7 @@ async def refresh_loop(stop: asyncio.Event) -> None:
     PRICE_LIST_REFRESH_MINUTES. Ошибки пишутся в лог и не останавливают цикл.
     """
     settings = get_settings()
-    if not settings.price_list_url:
+    if settings.price_list_source == "url" and not settings.price_list_url:
         log.info("Импорт прайса по расписанию выключен: PRICE_LIST_URL пуст")
         return
     interval = max(MIN_REFRESH_SECONDS, settings.price_list_refresh_minutes * 60)
@@ -573,6 +670,9 @@ async def refresh_loop(stop: asyncio.Event) -> None:
             pass
         timeout = interval
         try:
-            await run_import()
+            record = await run_import()
+            # Быстро разобрать накопившиеся письма, в покое используется обычный интервал.
+            if settings.price_list_source == "mail" and record and record.etag:
+                timeout = FIRST_CHECK_DELAY
         except Exception:
             log.exception("Сбой цикла обновления прайса")

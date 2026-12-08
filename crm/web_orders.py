@@ -8,7 +8,7 @@ from sqlalchemy.orm import selectinload
 
 from app.config import get_settings
 from app.db import get_session
-from app.models import Customer, LivePaymentAttempt, Order, ReturnLine, ReturnRequest
+from app.models import Customer, LivePaymentAttempt, Order, PaymentMethod, ReturnLine, ReturnRequest
 from app.services import acquiring
 from app.services import returns as returns_service
 from app.services.settlements import customer_totals
@@ -259,7 +259,9 @@ async def detail(
         ).all(),
         card_payment=(
             await acquiring.payment_view(session, order.id, live=True)
-            if get_settings().tbank_live_enabled and not (meta and meta.manual)
+            if get_settings().tbank_live_enabled
+            and order.payment_method != PaymentMethod.CASH_ON_DELIVERY
+            and not (meta and meta.manual)
             else None
         ),
         start=local(meta.start if meta else order.created_at).strftime("%Y-%m-%dT%H:%M"),

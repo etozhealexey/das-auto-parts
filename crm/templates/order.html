@@ -7,6 +7,7 @@
       <h1>{{ order.number }}</h1>
     </div>
     <div class="totals">
+      {% if order.payment_method_label %}<span>Способ оплаты<strong>{{ order.payment_method_label }}</strong></span>{% endif %}
       {% if card_payment %}<span>Оплата картой<strong>{{ card_payment.label }}</strong></span>{% endif %}
       <span>Сумма<strong>{{ order.total|money }}</strong></span>
       <span>

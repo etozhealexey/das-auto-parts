@@ -547,13 +547,100 @@ def test_disabled_dispatch_is_final_in_checkout_transaction(client, db_sessionma
     assert calls == []
 
 
+@pytest.mark.parametrize("method", ["online_card", "cash_on_delivery"])
+def test_checkout_keeps_chosen_payment_method(
+    client, db_sessionmaker, checkout_provider, monkeypatch, method
+):
+    from app.config import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "tbank_live_enabled", True)
+    monkeypatch.setattr(settings, "tbank_receipt_mode", "tbank")
+    monkeypatch.setattr(settings, "tbank_receipt_payment_method", "full_payment_on_consent")
+    prepare_checkout(client)
+    page = client.get("/checkout").text
+    assert "Онлайн картой" in page and "Наличными при получении" in page
+    assert 'value="online_card" checked' in page
+
+    fields = {**CHECKOUT_FORM, "payment_method": method, "receipt_consent_version": "single-v2"}
+    invalid = shop_post(client, "/checkout", data={**fields, "address": ""})
+    assert invalid.status_code == 400
+    assert f'value="{method}" checked' in invalid.text
+    checkout_provider.offers[0].price = 2100.01
+    review = shop_post(client, "/checkout", data=fields)
+    assert review.status_code == 409
+    assert f'value="{method}" checked' in review.text
+    assert order_count(db_sessionmaker) == 0
+    placed = shop_post(client, "/checkout", data=fields, follow_redirects=False)
+    assert placed.headers["location"] == "/orders/1?created=1"
+
+    async def verify():
+        async with db_sessionmaker() as session:
+            order = await session.get(Order, 1)
+            assert order.payment_method == method
+            assert order.total == Decimal("4830.02")
+            assert order.address == CHECKOUT_FORM["address"]
+            assert order.receipt_consent_version == ("single-v2" if method == "online_card" else None)
+            assert (order.receipt_consented_at is not None) == (method == "online_card")
+            assert (order.receipt_consent_text is not None) == (method == "online_card")
+
+    asyncio.run(verify())
+
+
+@pytest.mark.parametrize("live,accept_new", [(False, True), (True, False)])
+def test_checkout_offers_cash_while_card_payments_unavailable(
+    client, db_sessionmaker, monkeypatch, live, accept_new
+):
+    from app.config import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "tbank_live_enabled", live)
+    monkeypatch.setattr(settings, "tbank_accept_new_payments", accept_new)
+    prepare_checkout(client)
+    page = client.get("/checkout").text
+    assert 'value="cash_on_delivery" checked' in page
+    assert "Онлайн картой" not in page
+    forged = shop_post(client, "/checkout", data={**CHECKOUT_FORM, "payment_method": "online_card"})
+    assert forged.status_code == 400
+    assert order_count(db_sessionmaker) == 0
+    cash = shop_post(
+        client, "/checkout", data={**CHECKOUT_FORM, "payment_method": "cash_on_delivery"},
+        follow_redirects=False,
+    )
+    assert cash.headers["location"] == "/orders/1?created=1"
+
+
 @pytest.mark.parametrize(
-    ("enabled", "submitted", "accepted"),
-    [(True, "single-v2", True), (True, None, False), (True, "single-v1", False),
-     (True, ["single-v2", "single-v2"], False), (False, "single-v2", False)],
+    "invalid", ["", ["cash_on_delivery", "cash_on_delivery"], ["online_card", "cash_on_delivery"]]
+)
+def test_checkout_rejects_empty_or_multiple_payment_methods(
+    client, db_sessionmaker, monkeypatch, invalid
+):
+    from app.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "tbank_live_enabled", True)
+    prepare_checkout(client)
+    response = shop_post(client, "/checkout", data={**CHECKOUT_FORM, "payment_method": invalid})
+    assert response.status_code == 400
+    assert "Выберите доступный способ" in response.text
+    assert client.get("/api/v1/cart/count").json()["count"] == 2
+    assert order_count(db_sessionmaker) == 0
+
+
+@pytest.mark.parametrize(
+    ("enabled", "method", "submitted", "accepted"),
+    [
+        (True, None, "single-v2", True),
+        (True, "standard", "single-v2", True),
+        (True, None, None, False),
+        (True, "online_card", None, False),
+        (True, None, "single-v1", False),
+        (True, None, ["single-v2", "single-v2"], False),
+        (False, None, "single-v2", False),
+    ],
 )
 def test_checkout_records_only_presented_receipt_terms(
-    client, db_sessionmaker, monkeypatch, enabled, submitted, accepted
+    client, db_sessionmaker, monkeypatch, enabled, method, submitted, accepted
 ):
     from app.config import get_settings
 
@@ -568,6 +655,8 @@ def test_checkout_records_only_presented_receipt_terms(
     assert ('name="receipt_consent_version" value="single-v2"' in page) == enabled
 
     fields = CHECKOUT_FORM.copy()
+    if method is not None:
+        fields["payment_method"] = method
     if submitted is not None:
         fields["receipt_consent_version"] = submitted
     placed = shop_post(client, "/checkout", data=fields, follow_redirects=False)
@@ -576,6 +665,7 @@ def test_checkout_records_only_presented_receipt_terms(
     async def evidence():
         async with db_sessionmaker() as session:
             order = await session.get(Order, 1)
+            assert order.payment_method == ("online_card" if method == "online_card" else None)
             return order.receipt_consent_text, order.receipt_consented_at, order.receipt_consent_version
 
     consent, timestamp, version = asyncio.run(evidence())

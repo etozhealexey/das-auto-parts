@@ -46,6 +46,7 @@ async def regular(db):
         session.add_all(
             [
                 CashAccount(id=2, name="Карта", balance=0),
+                CashAccount(id=3, name="Банк", balance=0),
                 OrderItem(
                     order_id=1,
                     provider="site",
@@ -66,12 +67,14 @@ async def check_ledger(db, amounts):
     async with db() as session:
         payments = (await session.scalars(select(Payment).order_by(Payment.id))).all()
         entries = (await session.scalars(select(CashEntry).order_by(CashEntry.id))).all()
-        account = await session.get(CashAccount, 2)
         assert [p.amount for p in payments] == amounts
         assert [e.payment_id for e in entries] == [p.id for p in payments]
         assert all(e.order_id == 1 and e.actor_id is None for e in entries)
         assert all(p.manager_id is None and p.customer_id == 1 for p in payments)
-        assert account.balance == sum(amounts)
+        assert all(e.account_id == 3 and e.kind == "income" for e in entries)
+        assert [e.amount for e in entries] == amounts
+        assert (await session.get(CashAccount, 3)).balance == sum(amounts)
+        assert (await session.get(CashAccount, 2)).balance == 0
 
 
 async def test_only_confirmed_books_once_including_parallel_callbacks(regular):
@@ -144,7 +147,7 @@ async def test_ledger_preserves_confirmed_charge_across_refund_events_and_manual
                 "kind": "expense",
                 "order_id": 1,
                 "amount": "10",
-                "account_id": 2,
+                "account_id": 3,
                 "reference": "Выписка-1",
                 "article": "Возврат через банк",
             },
@@ -153,7 +156,7 @@ async def test_ledger_preserves_confirmed_charge_across_refund_events_and_manual
         await session.commit()
     await notify(regular, refund, bank)
     async with regular() as session:
-        assert (await session.get(CashAccount, 2)).balance == Decimal("700.02")
+        assert (await session.get(CashAccount, 3)).balance == Decimal("700.02")
         assert sorted(await session.scalars(select(Payment.amount))) == [
             Decimal(-10),
             Decimal("710.02"),
@@ -291,7 +294,7 @@ async def test_manual_expense_correction_is_allowed_after_online_receipt(regular
                 "kind": "expense",
                 "order_id": 1,
                 "amount": "10",
-                "account_id": 2,
+                "account_id": 3,
                 "reference": "Ошибка",
                 "article": "Возврат",
             },
@@ -300,7 +303,7 @@ async def test_manual_expense_correction_is_allowed_after_online_receipt(regular
         await session.commit()
         await finance.reverse(session, manager, expense.id, "Неверный расход")
         await session.commit()
-        assert (await session.get(CashAccount, 2)).balance == Decimal("710.02")
+        assert (await session.get(CashAccount, 3)).balance == Decimal("710.02")
 
 
 async def test_cannot_consume_reserved_amount_with_manual_payment_on_another_order(regular):
@@ -443,4 +446,34 @@ async def test_unknown_single_receipt_init_preserves_choice_and_never_opens_seco
     await sync(regular, bank)
     await notify(regular, calls[0], bank)
     assert len(calls) == 1
+    await check_ledger(regular, [Decimal("710.02")])
+
+
+async def test_cash_on_delivery_blocks_new_or_resumed_charge_and_preserves_bank_confirmation(regular):
+    bank = LiveBank()
+    async with regular() as session:
+        order = await session.get(Order, 1)
+        order.payment_method = "cash_on_delivery"
+        await session.commit()
+    with pytest.raises(acquiring.AcquiringError):
+        await start(regular, bank)
+    assert not bank.inits
+    async with regular() as session:
+        order = await session.get(Order, 1)
+        order.payment_method = "online_card"
+        await session.commit()
+    assert await start(regular, bank)
+    async with regular() as session:
+        order = await session.get(Order, 1)
+        order.payment_method = "cash_on_delivery"
+        await session.commit()
+        view = await acquiring.payment_view(session, order.id, live=True)
+        assert not view.can_start and view.can_refresh
+    with pytest.raises(acquiring.AcquiringError):
+        await start(regular, bank)
+    (payment,) = bank.inits
+    paid = replace(payment, status="CONFIRMED")
+    bank.records = [paid]
+    await sync(regular, bank)
+    await notify(regular, paid, bank)
     await check_ledger(regular, [Decimal("710.02")])

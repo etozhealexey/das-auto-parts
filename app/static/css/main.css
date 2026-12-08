@@ -221,6 +221,9 @@ footer{background:var(--ink);color:#9AA6B5;font-size:13px;margin-top:48px;}
 .field-error{color:var(--orange-dark);font-size:12px;}
 .radio-row{display:flex;flex-direction:column;gap:8px;font-size:14px;}
 .radio{display:flex;align-items:center;gap:8px;cursor:pointer;}
+.checkout-payment-options .radio{align-items:baseline;}
+.checkout-payment-options small{display:block;}
+.checkout-payment-options input:not(:checked) + span small{display:none;}
 .form-actions{display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin-top:6px;}
 .auth-layout{display:grid;grid-template-columns:1fr 320px;gap:24px;align-items:start;}
 .auth-panel{max-width:640px;}

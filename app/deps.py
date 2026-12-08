@@ -8,7 +8,7 @@ from urllib.parse import quote
 
 from fastapi import Depends, Request
 from fastapi.responses import RedirectResponse
-from sqlalchemy import delete, select
+from sqlalchemy import delete, false, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -56,6 +56,20 @@ async def _revoke_session(request: Request, session: AsyncSession) -> None:
     token = request.session.get(SESSION_AUTH_KEY)
     if token:
         await session.execute(delete(CustomerSession).where(CustomerSession.token_hash == _session_hash(token)))
+
+
+async def lock_login_customer(session: AsyncSession, customer: Customer) -> bool:
+    """Сверить проверенный хэш под блокировкой до объединения корзины и выдачи сессии."""
+    if session.get_bind().dialect.name == "sqlite":
+        # SQLite не поддерживает FOR UPDATE. Начинаем пишущую транзакцию до сверки.
+        await session.execute(update(Customer).where(false()).values(is_active=Customer.is_active))
+    customer_id = await session.scalar(
+        select(Customer.id)
+        .where(Customer.id == customer.id, Customer.password_hash == customer.password_hash,
+               Customer.is_active.is_(True))
+        .with_for_update()
+    )
+    return customer_id is not None
 
 
 async def login_customer(request: Request, customer: Customer, session: AsyncSession) -> None:

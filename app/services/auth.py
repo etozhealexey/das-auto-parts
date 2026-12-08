@@ -1,15 +1,36 @@
 """Пароли и проверка регистрационных данных. Хэш — scrypt из стандартной библиотеки."""
 
+import asyncio
 import hashlib
 import hmac
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
+from threading import BoundedSemaphore
+
+from fastapi import HTTPException
 
 SCRYPT_N = 2**14
 SCRYPT_R = 8
 SCRYPT_P = 1
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _LEGAL_FORMS = {"ООО", "ИП", "АО", "ЗАО", "ПАО", "ОАО", "НКО", "LLC", "LTD"}
+
+
+_password_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="password")
+_password_slots = BoundedSemaphore(4)  # два вычисления и до двух ожидающих запросов
+
+
+async def password_work(function, *args):
+    if not _password_slots.acquire(blocking=False):
+        raise HTTPException(429, "Сервис входа занят. Повторите позже.", headers={"Retry-After": "1"})
+    try:
+        future = _password_pool.submit(function, *args)
+    except RuntimeError:
+        _password_slots.release()
+        raise
+    future.add_done_callback(lambda _: _password_slots.release())
+    return await asyncio.wrap_future(future)
 
 
 def hash_password(password: str) -> str:
@@ -75,6 +96,12 @@ def validate_registration(
         errors["phone"] = "Телефон — до 50 символов"
     elif len(re.sub(r"\D", "", phone)) < 10:
         errors["phone"] = "Укажите телефон"
+    errors.update(validate_password(password, password2))
+    return errors
+
+
+def validate_password(password: str, password2: str) -> dict[str, str]:
+    errors: dict[str, str] = {}
     if len(password) < 8:
         errors["password"] = "Пароль не короче 8 символов"
     elif password != password2:

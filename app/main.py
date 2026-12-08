@@ -8,7 +8,18 @@ from starlette.middleware.sessions import SessionMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.config import get_settings
-from app.routers import account, acquiring, api, auth, cart, catalog, crm_redirect, pages, returns
+from app.routers import (
+    account,
+    acquiring,
+    api,
+    auth,
+    cart,
+    catalog,
+    crm_redirect,
+    pages,
+    password_reset,
+    returns,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)  # не писать каждый запрос к API в лог
@@ -55,6 +66,7 @@ def create_app() -> FastAPI:
     app.include_router(pages.router)
     app.include_router(catalog.router)
     app.include_router(auth.router)
+    app.include_router(password_reset.router)
     app.include_router(cart.router)
     app.include_router(api.router)
     return app

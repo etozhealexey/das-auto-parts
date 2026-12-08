@@ -24,9 +24,11 @@ def render(request: Request, template: str, status_code: int = 200, **context):
     if template in ("checkout.html", "cart.html"):
         context["cart_version"] = cart_service.cart_version(context["items"])
         context["delivery_range"] = cart_service.delivery_range
-    if template == "checkout.html" and cart_service.checkout_offers_single_receipt():
-        context["receipt_consent_version"] = CHECKOUT_RECEIPT_VERSION
-        context["receipt_consent_text"] = RECEIPT_CONSENT_TEXT
+    if template == "checkout.html":
+        context["payment_options"] = cart_service.checkout_payment_options()
+        if cart_service.checkout_offers_single_receipt():
+            context["receipt_consent_version"] = CHECKOUT_RECEIPT_VERSION
+            context["receipt_consent_text"] = RECEIPT_CONSENT_TEXT
     return templates.TemplateResponse(request, template, context, status_code=status_code)
 
 
@@ -198,11 +200,16 @@ async def checkout_submit(
 ):
     if customer is None:
         return login_redirect(request)
+    submitted = await request.form()
+    methods = submitted.getlist("payment_method")
+    # Form подставляет значение по умолчанию для пустой строки и выбирает последний из дублей.
+    if methods and methods != [payment_method]:
+        payment_method = ""
     form = CheckoutForm(
         delivery_method=delivery_method, contact_name=contact_name, phone=phone, address=address,
         comment=comment, payment_method=payment_method,
         accepted_receipt_terms=(
-            (await request.form()).getlist("receipt_consent_version") == [CHECKOUT_RECEIPT_VERSION]
+            submitted.getlist("receipt_consent_version") == [CHECKOUT_RECEIPT_VERSION]
         ),
     )
     errors = form.validate()

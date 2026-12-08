@@ -5,6 +5,9 @@
   <div class="auth-layout">
     <div class="panel auth-panel" style="max-width:460px;">
       <h1 class="page-title">Вход в личный кабинет</h1>
+      {% if request.query_params.get('password_reset') == '1' and not error %}
+        <p class="alert-box info" role="status">Пароль обновлён. Войдите с новым паролем.</p>
+      {% endif %}
       {% if error %}<div class="alert-box" style="margin-bottom:14px;">{{ error }}</div>{% endif %}
       <form method="post" action="/login" class="form">
         <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -17,6 +20,7 @@
           <span class="field-label">Пароль</span>
           <input type="password" name="password" required autocomplete="current-password">
         </label>
+        {% if settings.password_reset_enabled %}<a class="link" href="/forgot-password">Забыли пароль?</a>{% endif %}
         <div class="form-actions">
           <button class="btn" type="submit">Войти</button>
           <span class="muted">Нет аккаунта? <a class="link" href="/register?next={{ next|urlencode }}">Зарегистрироваться</a></span>

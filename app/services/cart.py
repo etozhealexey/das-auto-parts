@@ -13,7 +13,15 @@ from sqlalchemy import false, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.models import CartItem, Customer, Order, OrderItem, PriceOffer, TelegramOrderNotification
+from app.models import (
+    CartItem,
+    Customer,
+    Order,
+    OrderItem,
+    PaymentMethod,
+    PriceOffer,
+    TelegramOrderNotification,
+)
 from app.receipt_consent import (
     CHECKOUT_RECEIPT_VERSION,
     RECEIPT_CONSENT_TEXT,
@@ -131,6 +139,17 @@ async def recheck_items(items: list[CartItem], pricing: PricingService) -> list[
     return messages
 
 
+def checkout_payment_options() -> dict[str, str]:
+    settings = get_settings()
+    options: dict[str, str] = {}
+    if settings.tbank_live_enabled and settings.tbank_accept_new_payments:
+        options[PaymentMethod.ONLINE_CARD] = PaymentMethod.ONLINE_CARD.label
+    options[PaymentMethod.CASH_ON_DELIVERY] = PaymentMethod.CASH_ON_DELIVERY.label
+    if settings.tbank_demo_enabled:
+        options["tbank_demo"] = "Тестовая оплата картой через Т-Банк"
+    return options
+
+
 def checkout_offers_single_receipt() -> bool:
     settings = get_settings()
     return settings.tbank_accept_new_payments and offers_single_receipt(settings)
@@ -148,10 +167,8 @@ class CheckoutForm:
 
     def validate(self) -> dict[str, str]:
         errors: dict[str, str] = {}
-        if self.payment_method != "standard" and not (
-            self.payment_method == "tbank_demo" and get_settings().tbank_demo_enabled
-        ):
-            errors["payment_method"] = "Выберите доступный способ оформления заказа"
+        if self.payment_method != "standard" and self.payment_method not in checkout_payment_options():
+            errors["payment_method"] = "Выберите доступный способ оплаты"
         if self.delivery_method != "delivery":
             errors["delivery_method"] = "Доступна только доставка по адресу"
         if len(self.address.strip()) < 5:
@@ -331,7 +348,7 @@ async def merge_cart_on_login(session: AsyncSession, customer: Customer, cart_to
         else:
             item.customer_id = customer.id
             item.cart_token = None
-    await session.commit()
+    # Корзина фиксируется вместе с новой сессией в login_customer.
 
 
 async def checkout(
@@ -362,6 +379,9 @@ async def checkout(
         supplier_status="queued" if send_to_supplier else "disabled",
         supplier_message=None if send_to_supplier else disabled_message,
         tbank_demo=tbank_demo,
+        payment_method=(
+            None if form.payment_method in ("standard", "tbank_demo") else PaymentMethod(form.payment_method)
+        ),
         total=cart_total(items),
         delivery_method=form.delivery_method,
         address=form.address.strip() or None,
@@ -369,7 +389,11 @@ async def checkout(
         phone=form.phone.strip(),
         comment=form.comment.strip() or None,
     )
-    if form.accepted_receipt_terms and not tbank_demo and checkout_offers_single_receipt():
+    if (
+        form.accepted_receipt_terms
+        and form.payment_method in ("standard", PaymentMethod.ONLINE_CARD)
+        and checkout_offers_single_receipt()
+    ):
         order.receipt_consent_version = CHECKOUT_RECEIPT_VERSION
         order.receipt_consent_text = RECEIPT_CONSENT_TEXT
         order.receipt_consented_at = func.now()

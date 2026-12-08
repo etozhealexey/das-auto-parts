@@ -14,7 +14,9 @@ db_sessionmaker = fixtures.db_sessionmaker
 def test_unavailable_payment_method_keeps_cart(client, db_sessionmaker, value):
     fixtures.prepare_checkout(client)
     page = client.get("/checkout")
-    assert 'name="payment_method"' not in page.text
+    assert 'value="cash_on_delivery" checked' in page.text
+    assert 'value="tbank_demo"' not in page.text
+    assert 'value="online_card"' not in page.text
     response = shop_post(
         client,
         "/checkout",

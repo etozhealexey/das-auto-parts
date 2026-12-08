@@ -1,8 +1,8 @@
 """Импорт прайс-листа autoeuro вручную.
 
 Запуск: uv run python -m scripts.import_pricelist [--file PATH] [--force]
-  --file   локальный ZIP или CSV вместо скачивания по PRICE_LIST_URL
-  --force  скачать и импортировать, даже если файл на сервере не менялся с прошлого раза
+  --file   локальный ZIP или CSV вместо настроенного источника
+  --force  для URL пропустить проверку ETag
 
 Адрес прайса содержит токен аккаунта, поэтому он не печатается: в итоге только склад,
 имя файла и счётчики, в логе — только хост.
@@ -20,7 +20,9 @@ from app.services.pricelist.importer import run_import
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Импорт прайс-листа autoeuro в каталог")
     parser.add_argument("--file", type=Path, help="локальный ZIP или CSV вместо скачивания")
-    parser.add_argument("--force", action="store_true", help="не делать условный запрос по ETag")
+    parser.add_argument(
+        "--force", action="store_true", help="в режиме URL не делать условный запрос по ETag"
+    )
     return parser.parse_args(argv)
 
 
@@ -50,7 +52,7 @@ async def main(argv: list[str] | None = None) -> int:
     )
     if record.message:
         print(record.message)
-    return 0 if record.status == "done" else 1
+    return 0 if record.status in {"done", "skipped"} else 1
 
 
 if __name__ == "__main__":
