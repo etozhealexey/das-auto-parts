@@ -18,14 +18,11 @@ logging.getLogger("httpx").setLevel(logging.WARNING)  # не писать каж
 async def lifespan(app: FastAPI):
     import asyncio
 
-    from app.services.pricelist.importer import refresh_loop
     from app.services.supplier_orders import retry_loop
     from app.services.telegram_notifications import notification_loop
 
     stop = asyncio.Event()
-    tasks = [
-        asyncio.create_task(loop(stop)) for loop in (retry_loop, refresh_loop, notification_loop)
-    ]
+    tasks = [asyncio.create_task(retry_loop(stop)), asyncio.create_task(notification_loop(stop))]
     try:
         yield
     finally:

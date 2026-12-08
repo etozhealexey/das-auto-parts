@@ -1,0 +1,28 @@
+[Unit]
+Description=Das-Auto-Parts warehouse price list
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dasauto
+Group=dasauto
+WorkingDirectory=/srv/das-auto-parts
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/srv/das-auto-parts/.venv/bin/python -m scripts.pricelist_worker
+Restart=on-failure
+RestartSec=30s
+TimeoutStopSec=4min
+MemoryHigh=704M
+MemoryMax=768M
+CPUWeight=25
+IOWeight=25
+TasksMax=128
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
