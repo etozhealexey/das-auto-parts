@@ -10,7 +10,7 @@ from app.models import LivePaymentAttempt, Order, ReturnLine, ReturnRequest
 from app.services import tbank_accounting
 from crm.common import audit, check_version, document_quantities, rounded, text
 from crm.finance import guard_charge_reduction
-from crm.inventory import document, move_stock
+from crm.inventory import all_costs_known, document, move_stock
 from crm.models import OrderLineMeta, ReturnCredit, StockDocument, StockMovement
 from crm.purchase_costs import receipt_costs_for_items
 
@@ -54,9 +54,9 @@ async def restock_value(session, doc, product_id, qty):
         StockDocument.order_id == doc.order_id,
         StockDocument.warehouse_id == doc.warehouse_id,
     )
-    issued_qty, issued_value = (
+    issued_qty, issued_value, cost_known = (
         await session.execute(
-            select(-func.sum(StockMovement.qty), -func.sum(StockMovement.value))
+            select(-func.sum(StockMovement.qty), -func.sum(StockMovement.value), all_costs_known())
             .join(StockDocument, StockDocument.id == StockMovement.document_id)
             .where(*source, StockDocument.kind == "issue", StockMovement.product_id == product_id)
         )
@@ -76,7 +76,7 @@ async def restock_value(session, doc, product_id, qty):
     ).one()
     if not issued_qty or qty > issued_qty - returned_qty:
         raise HTTPException(409, "Количество превышает остаток исходной отгрузки")
-    return rounded((issued_value - returned_value) * qty / (issued_qty - returned_qty))
+    return rounded((issued_value - returned_value) * qty / (issued_qty - returned_qty)), cost_known
 
 
 async def receive(session, user, return_id, data):
@@ -122,9 +122,15 @@ async def receive(session, user, return_id, data):
                 reference=f"Возврат №{return_id}",
             )
         doc = docs[warehouse_id]
-        credit.stock_basis = await restock_value(session, doc, product_id, credit.qty)
+        credit.stock_basis, known = await restock_value(session, doc, product_id, credit.qty)
         await move_stock(
-            session, doc, product_id, credit.qty, credit.cost, exact_value=credit.stock_basis
+            session,
+            doc,
+            product_id,
+            credit.qty,
+            credit.cost,
+            exact_value=credit.stock_basis,
+            source_known=known,
         )
         credit.stock_document_id = doc.id
     audit(
@@ -160,8 +166,22 @@ async def reverse_credit(session, user, return_id, credit_id, data):
             reference=f"Сторно возврата №{return_id}",
             comment=reason,
         )
+        known = await session.scalar(
+            select(StockMovement.cost_known).where(
+                StockMovement.document_id == original.stock_document_id,
+                StockMovement.product_id == meta.product_id,
+            )
+        )
+        if known is None:
+            raise HTTPException(409, "Не найдено складское движение приёмки")
         await move_stock(
-            session, stock_doc, meta.product_id, -original.qty, 0, exact_value=-original.stock_basis
+            session,
+            stock_doc,
+            meta.product_id,
+            -original.qty,
+            0,
+            exact_value=-original.stock_basis,
+            source_known=known,
         )
     session.add(
         ReturnCredit(

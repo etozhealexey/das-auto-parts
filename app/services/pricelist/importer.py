@@ -32,6 +32,7 @@ from app.config import Settings, get_settings
 from app.db import SessionLocal
 from app.models import PriceListImport, PriceListItem
 from app.services.pricelist.categories import assign_category
+from app.services.pricelist.download import FetchResult, PriceListError, download_price_list
 from app.services.pricelist.mailbox import MailboxError, MailPrice, fetch_mail_price_list
 from app.services.pricelist.slug import slugify
 from app.services.pricing.base import normalize_code
@@ -71,10 +72,6 @@ LEN_KEY, LEN_BRAND, LEN_CODE, LEN_NAME, LEN_SHORT, LEN_CERT, LEN_CERT_URL, LEN_C
 )  # fmt: skip
 
 _import_lock = asyncio.Lock()
-
-
-class PriceListError(Exception):
-    """Прайс не удалось скачать или разобрать."""
 
 
 @dataclass(slots=True)
@@ -118,15 +115,6 @@ class ParseStats:
         if not self.reasons:
             return ""
         return "пропущено: " + ", ".join(f"{r} {n}" for r, n in self.reasons.most_common())
-
-
-@dataclass(slots=True)
-class FetchResult:
-    status: str  # ok | not_modified
-    content: bytes | None
-    etag: str | None
-    last_modified: str | None
-    file_name: str
 
 
 def _cut(value: str | None, limit: int) -> str | None:
@@ -273,41 +261,8 @@ async def fetch_price_list(
     timeout: float = 120.0,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> FetchResult:
-    """Скачать прайс. С etag — условный запрос: 304 → not_modified без содержимого.
-
-    В логах и ошибках только хост: адрес прайса содержит токен аккаунта.
-    """
-    parts = urlsplit(url)
-    host = parts.hostname or "?"
-    headers = {"If-None-Match": etag} if etag else {}
-    try:
-        async with (
-            httpx.AsyncClient(
-                follow_redirects=True, timeout=timeout, transport=transport
-            ) as client,
-            client.stream("GET", url, headers=headers) as response,
-        ):
-            content = bytearray()
-            if response.is_success:
-                async for chunk in response.aiter_bytes():
-                    content.extend(chunk)
-                    if len(content) > MAX_DOWNLOAD_BYTES:
-                        raise PriceListError("Скачиваемый прайс превышает допустимый размер")
-    except (httpx.HTTPError, httpx.InvalidURL) as exc:
-        # текст исключения httpx может содержать адрес с токеном — наружу только тип ошибки
-        raise PriceListError(f"Не удалось скачать прайс с {host}: {type(exc).__name__}") from None
-    log.info("Прайс %s: HTTP %s", host, response.status_code)
-    if response.status_code == 304:
-        return FetchResult("not_modified", None, etag, None, "pricelist.csv")
-    if not response.is_success:
-        raise PriceListError(f"Прайс с {host}: HTTP {response.status_code}")
-    # URL и конечный путь редиректа могут содержать приватную часть даже в имени файла.
-    return FetchResult(
-        "ok",
-        bytes(content),
-        response.headers.get("ETag"),
-        response.headers.get("Last-Modified"),
-        "pricelist.csv",
+    return await download_price_list(
+        url, etag=etag, timeout=timeout, transport=transport, max_bytes=MAX_DOWNLOAD_BYTES
     )
 
 

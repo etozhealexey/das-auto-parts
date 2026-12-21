@@ -32,7 +32,7 @@
                 {{ p.code }} · {{ p.name }}</a></td>
             <td>{{ w.name }}</td>
             <td>{{ s.qty }}</td>
-            <td>{{ s.value|money }}</td>
+            <td>{{ s.value|money if s.unpriced_qty == 0 else 'Стоимость не определена' }}</td>
           </tr>
         {% else %}
           <tr>

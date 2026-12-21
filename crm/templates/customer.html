@@ -119,14 +119,20 @@
         <article>
           <span>Получено товаров</span>
           <strong>{{ supplier_charged|money }}</strong>
+          {% if supplier_unpriced %}<small>Только по известным ценам</small>{% endif %}
         </article>
         <article>
           <span>Оплачено поставщику</span>
           <strong>{{ supplier_paid|money }}</strong>
         </article>
         <article>
-          <span>{{ 'К оплате поставщику' if supplier_balance>=0 else 'Аванс поставщику' }}</span>
-          <strong>{{ (supplier_balance if supplier_balance>=0 else -supplier_balance)|money }}</strong>
+          {% if supplier_unpriced %}
+            <span>Долг поставщику не определён</span>
+            <strong>Нет закупочной цены для {{ supplier_unpriced }} шт.</strong>
+          {% else %}
+            <span>{{ 'К оплате поставщику' if supplier_balance>=0 else 'Аванс поставщику' }}</span>
+            <strong>{{ (supplier_balance if supplier_balance>=0 else -supplier_balance)|money }}</strong>
+          {% endif %}
         </article>
       </div>
       <div class="table-wrap">
@@ -139,12 +145,12 @@
             </tr>
           </thead>
           <tbody>
-            {% for d,total in supplier_receipts %}
+            {% for d,total,missing in supplier_receipts %}
               <tr>
                 <td>
                   <a href="/crm/stock/{{ d.id }}">{{ d.reference }}</a></td>
                 <td>{{ d.created_at|date('%d.%m.%Y') }}</td>
-                <td>{{ total|money }}</td>
+                <td>{{ total|money if not missing else 'Закупка указана не полностью' }}</td>
               </tr>
             {% endfor %}
           </tbody>

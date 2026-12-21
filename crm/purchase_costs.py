@@ -10,16 +10,15 @@ from crm.common import audit, rounded
 from crm.models import OrderLineMeta, StockDocument, StockMovement, Warehouse
 
 
-def can_link_receipt(order, meta, item, line, lock_reason):
+def can_link_receipt(order, meta, item, line):
     if not (meta and meta.manual and line and item.provider == "crm"):
         return False
     if line.warehouse_id is not None or line.issued or order.status == "cancelled":
         return False
     if order.status in ("done", "shipped"):
         return not item.supplier_price and line.cost_receipt_movement_id is None
-    return not lock_reason and (
-        not item.supplier_price or line.cost_receipt_movement_id is not None
-    )
+    # Заявка на возврат фиксирует состав и цену продажи, но не выбор закупки.
+    return not item.supplier_price or line.cost_receipt_movement_id is not None
 
 
 def purchase_cutoff(order, meta):
@@ -49,7 +48,7 @@ def receipt_options(cutoff):
         .join(StockDocument, StockDocument.id == StockMovement.document_id)
         .join(Warehouse, Warehouse.id == StockDocument.warehouse_id)
         .where(
-            StockMovement.value > 0,
+            StockMovement.cost_known.is_(True),
             StockDocument.kind == "receipt",
             StockDocument.created_at <= cutoff,
             StockMovement.qty + corrected_qty > 0,
@@ -77,15 +76,17 @@ async def validate_sale_receipts(session, lines):
         line.cost_receipt_movement_id for line in lines if line.cost_receipt_movement_id
     }
     if not movement_ids:
-        return
+        return {}
     await lock_receipts(session, movement_ids)
     rows = await session.execute(
         receipt_options(datetime.now(UTC)).where(StockMovement.id.in_(movement_ids))
     )
-    if {movement.id for movement, _, _ in rows} != movement_ids:
+    costs = {movement.id: rounded(movement.value / movement.qty) for movement, _, _ in rows}
+    if costs.keys() != movement_ids:
         raise HTTPException(
             409, "Выбранный приход исправлен. Проверьте закупку и выберите действующую накладную"
         )
+    return costs
 
 
 async def link_receipt(session, user, order, meta, item, line, movement_id):
@@ -102,8 +103,6 @@ async def link_receipt(session, user, order, meta, item, line, movement_id):
     movement, doc, _ = row
     cost = rounded(movement.value / movement.qty)
     line.cost_receipt_movement_id = movement.id
-    if order.status not in ("done", "shipped"):
-        item.supplier_price = cost
     meta.version += 1
     audit(
         session,

@@ -172,7 +172,13 @@ async def report_data(session, start, end):
             select(
                 Warehouse.name,
                 func.coalesce(func.sum(Stock.qty), 0),
-                func.coalesce(func.sum(Stock.value), 0),
+                case(
+                    (
+                        func.count(Stock.product_id).filter(Stock.unpriced_qty.is_distinct_from(0))
+                        == 0,
+                        func.coalesce(func.sum(Stock.value), 0),
+                    )
+                ),
             )
             .outerjoin(Stock, Stock.warehouse_id == Warehouse.id)
             .group_by(Warehouse.id)
@@ -189,13 +195,29 @@ async def report_data(session, start, end):
         )
     ).all()
     receipts = supplier_receipts().subquery()
-    purchases = await session.scalar(
-        select(func.coalesce(func.sum(receipts.c.amount), 0)).where(
-            receipts.c.created_at >= since, receipts.c.created_at < until
+    period_receipts = (
+        select(
+            func.sum(receipts.c.amount).label("amount"),
+            func.sum(receipts.c.unpriced_qty).label("unpriced_qty"),
         )
+        .where(receipts.c.created_at >= since, receipts.c.created_at < until)
+        .group_by(func.coalesce(receipts.c.correction_of, receipts.c.id))
+        .subquery()
     )
+    purchases, partial_purchases = (
+        await session.execute(
+            select(
+                func.coalesce(func.sum(period_receipts.c.amount), 0),
+                func.count().filter(period_receipts.c.unpriced_qty != 0),
+            )
+        )
+    ).one()
     supplier_charges = (
-        select(receipts.c.party_id, func.sum(receipts.c.amount).label("total"))
+        select(
+            receipts.c.party_id,
+            func.sum(receipts.c.amount).label("total"),
+            func.sum(receipts.c.unpriced_qty).label("unpriced_qty"),
+        )
         .group_by(receipts.c.party_id)
         .subquery()
     )
@@ -218,8 +240,13 @@ async def report_data(session, start, end):
         await session.execute(
             select(
                 Customer,
-                func.coalesce(supplier_charges.c.total, 0)
-                - func.coalesce(supplier_paid.c.total, 0),
+                case(
+                    (
+                        func.coalesce(supplier_charges.c.unpriced_qty, 0) == 0,
+                        func.coalesce(supplier_charges.c.total, 0)
+                        - func.coalesce(supplier_paid.c.total, 0),
+                    )
+                ),
             )
             .outerjoin(supplier_charges, supplier_charges.c.party_id == Customer.id)
             .outerjoin(supplier_paid, supplier_paid.c.customer_id == Customer.id)
@@ -251,6 +278,7 @@ async def report_data(session, start, end):
         "supplier_balances": supplier_balances,
         "order_stats": statuses,
         "purchases": purchases,
+        "partial_purchases": partial_purchases,
         "daily": daily,
         "maximum": maximum,
     }
@@ -313,8 +341,11 @@ async def export(
         writer.writerow([e.kind, safe(e.reference), local(e.created_at).date(), e.amount])
     for c, value in data["balances"]:
         writer.writerow(["Текущий баланс", safe(c.name), "", value])
+    title = "Закупки (только с известной ценой)" if data["partial_purchases"] else "Закупки"
+    writer.writerow([title, "", "", data["purchases"]])
     for c, value in data["supplier_balances"]:
-        writer.writerow(["Долг поставщику", safe(c.name), "", value])
+        title = "Долг поставщику" if value is not None else "Долг поставщику (цена не указана)"
+        writer.writerow([title, safe(c.name), "", value])
     return Response(
         "\ufeff" + out.getvalue(),
         media_type="text/csv; charset=utf-8",

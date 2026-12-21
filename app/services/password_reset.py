@@ -46,10 +46,15 @@ def _valid_link(token: str):
     )
 
 
-async def is_reset_token_valid(session: AsyncSession, token: str) -> bool:
+async def is_reset_token_valid(
+    session: AsyncSession, token: str, *, email: str | None = None
+) -> bool:
     if len(token) != 43 or not token.isascii():
         return False
-    return await session.scalar(select(Customer.id).where(*_valid_link(token))) is not None
+    query = select(Customer.id).where(*_valid_link(token))
+    if email is not None:
+        query = query.where(Customer.email == email)
+    return await session.scalar(query) is not None
 
 
 async def reset_password(session: AsyncSession, token: str, password: str) -> bool:

@@ -24,6 +24,9 @@
             <td class="num">{{ delivery_range(i) }}</td>
             <td class="price">{{ i.price|money }}</td>
             <td class="num">
+              {% if quantity_error and quantity_item_id == i.id %}
+                <div role="alert" class="field-error" style="white-space:normal">{{ quantity_error }}</div>
+              {% endif %}
               <form method="post" action="/cart/update" class="qty-form">
                 <input type="hidden" name="csrf" value="{{ csrf }}">
                 <input type="hidden" name="item_id" value="{{ i.id }}">

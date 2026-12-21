@@ -93,7 +93,7 @@ def test_demo_price_review_and_confirmed_bank_state(client, checkout_provider, d
     assert response.status_code == 303
     assert response.headers["location"] == "https://pay.tbank.ru/new/test-only"
     assert len(demo_bank["init"]) == 1
-    assert demo_bank["init"][0][1:] == (483002, 1)
+    assert demo_bank["init"][0][1:] == (504002, 1)
     assert "/orders/1/return" not in client.get("/orders").text
     detail = client.get("/orders/1?Success=true&Status=CONFIRMED")
     assert detail.status_code == 200
@@ -158,7 +158,7 @@ def signed_notification(order_id, **changes):
         "TerminalKey": "TESTDEMO",
         "OrderId": order_id,
         "PaymentId": 123456789,
-        "Amount": 468598,
+        "Amount": 488972,
         "Success": True,
         "Status": "CONFIRMED",
         "ErrorCode": "0",
@@ -181,7 +181,7 @@ def test_signed_webhook_without_session_and_failure_paths(client, demo_bank):
     valid = signed_notification(merchant_id)
     assert client.post(path, content=b"{broken").status_code == 400
     assert client.post(path, json={**valid, "Token": "wrong"}).status_code == 400
-    for changes in ({"Amount": 468599}, {"PaymentId": 123456788}, {"OrderId": "foreign"}):
+    for changes in ({"Amount": 488973}, {"PaymentId": 123456788}, {"OrderId": "foreign"}):
         bad = client.post(path, json=signed_notification(merchant_id, **changes))
         assert bad.status_code == 400 and bad.text != "OK"
     for _ in range(2):

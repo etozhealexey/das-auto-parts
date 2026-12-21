@@ -9,6 +9,7 @@ from sqlalchemy import func, select
 
 from app.models import OrderItem, ReturnLine
 from crm.common import rounded
+from crm.inventory import all_costs_known
 from crm.models import OrderLineMeta, ReturnCredit, StockDocument, StockMovement
 from crm.purchase_costs import receipt_costs_for_items
 
@@ -48,6 +49,7 @@ class StockIssue(NamedTuple):
     product_id: int
     qty: int
     value: Decimal
+    cost_known: bool
 
 
 async def stock_issues(session, order_ids):
@@ -60,6 +62,7 @@ async def stock_issues(session, order_ids):
             StockMovement.product_id,
             (-func.sum(StockMovement.qty)).label("qty"),
             (-func.sum(StockMovement.value)).label("value"),
+            all_costs_known().label("cost_known"),
         )
         .join(StockMovement, StockMovement.document_id == StockDocument.id)
         .where(StockDocument.kind == "issue", StockDocument.order_id.in_(order_ids))
@@ -129,23 +132,25 @@ async def gross_profit(session, sold, credits):
     sold_issues = set()
     for item in items:
         issue = issues.get(item.id)
-        if issue and issue.value:
+        if issue and not issue.cost_known:
+            cost = None
+        elif issue:
             # Реализация включает весь заказ: списываем сумму группы один раз.
             cost = Decimal(0) if issue in sold_issues else issue.value
             sold_issues.add(issue)
         else:
             unit = item.supplier_price or linked_costs.get(item.id)
-            cost = unit * item.qty if unit else None
+            cost = unit * item.qty if unit is not None else None
         result.add(item.total, cost)
 
     stock_costs = await returned_stock_costs(session, issues, credits)
     for credit, _, item_id in credits:
-        if credit.id in stock_costs and issues[item_id].value:
-            cost = stock_costs[credit.id]
-        elif credit.stock_basis:
+        if credit.id in stock_costs:
+            cost = stock_costs[credit.id] if issues[item_id].cost_known else None
+        elif credit.stock_basis is not None:
             cost = credit.stock_basis
         else:
             unit = credit.cost or linked_costs.get(item_id)
-            cost = unit * credit.qty if unit else None
+            cost = unit * credit.qty if unit is not None else None
         result.add(-credit.price * credit.qty, -cost if cost is not None else None)
     return result

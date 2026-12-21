@@ -46,7 +46,7 @@ def test_new_checkout_queues_exactly_one_notification(client, db_sessionmaker, m
     assert (row.order_id, row.number, row.total, row.quantity, row.attempts) == (
         1,
         "DAP-10001",
-        Decimal("4685.98"),
+        Decimal("4889.72"),
         2,
         0,
     )
@@ -212,8 +212,8 @@ def test_checkout_notification_uses_only_its_saved_items(
     asyncio.run(deliver())
     assert texts == [
         (
-            "Новый заказ DAP-10001\nСумма: 4 685,98 ₽\n\n"
-            "1. TOYOTA 0446533471 — Колодки\n   2 шт. × 2 342,99 ₽ = 4 685,98 ₽\n\n"
+            "Новый заказ DAP-10001\nСумма: 4 889,72 ₽\n\n"
+            "1. TOYOTA 0446533471 — Колодки\n   2 шт. × 2 444,86 ₽ = 4 889,72 ₽\n\n"
             "https://shop.example.com/crm/orders/1"
         )
     ]

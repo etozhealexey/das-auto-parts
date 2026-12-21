@@ -6,8 +6,10 @@ from ipaddress import ip_address
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DEFAULT_PRICE_MARKUP_PERCENT = 20
 
 
 def _integration_url(value: str, *, origin: bool, allow_loopback: bool = False) -> bool:
@@ -67,6 +69,9 @@ class Settings(BaseSettings):
     )
 
     database_url: str = "postgresql+asyncpg://dasauto:dasauto@localhost:5432/dasauto"
+    db_pool_size: int = Field(default=5, gt=0)
+    db_max_overflow: int = Field(default=10, ge=0)
+    db_pool_recycle_seconds: int = -1
     app_env: Literal["local", "production"] = "local"
     session_https_only: bool = False
     allowed_hosts: list[str] = ["*"]
@@ -85,7 +90,7 @@ class Settings(BaseSettings):
     supplier_orders_enabled: bool = False
     supplier_orders_retry_minutes: int = 5
     supplier_orders_max_attempts: int = 12
-    price_markup_percent: float = 15.0  # наценка к цене поставщика, %
+    price_markup_percent: float = DEFAULT_PRICE_MARKUP_PERCENT  # наценка к цене поставщика, %
     delivery_extra_days: int = 1  # сдвиг сроков поставки относительно поставщика, дней
 
     password_reset_enabled: bool = False
@@ -137,6 +142,13 @@ class Settings(BaseSettings):
     site_city: str = "Санкт-Петербург, склад Шушары"
     site_phone: str = "+7 (993) 961-25-08"
     timezone: str = "Europe/Moscow"  # в каком поясе показывать даты и сроки
+
+    @field_validator("db_pool_recycle_seconds")
+    @classmethod
+    def validate_db_pool_recycle_seconds(cls, seconds: int) -> int:
+        if seconds != -1 and seconds < 1:
+            raise ValueError("DB_POOL_RECYCLE_SECONDS должен быть -1 или положительным")
+        return seconds
 
     @property
     def site_phone_href(self) -> str:

@@ -60,7 +60,7 @@ def test_api_search_returns_client_prices_without_supplier_fields(client):
     assert [o["offer_key"] for o in data] == ["T1", "S1"]
 
     original = data[0]
-    assert original["price"] == 2342.99
+    assert original["price"] == 2444.86
     assert "supplier_price" not in original
     assert "raw" not in original
     assert original["delivery_time"] == "2026-11-01T09:00:00+03:00"  # +1 день
@@ -70,7 +70,7 @@ def test_api_search_returns_client_prices_without_supplier_fields(client):
     assert original["currency"] == "RUB"
 
     analog = data[1]
-    assert analog["price"] == 1604.79
+    assert analog["price"] == 1674.56
     assert analog["cross_type"] == 3
     assert analog["is_dealer"] is True
 
@@ -93,8 +93,8 @@ def test_search_page_renders_originals_and_analogs_with_markup(client):
     assert "Искомая деталь" in html
     assert "Аналоги и замены" in html
     # фильтр money разделяет тысячи узким неразрывным пробелом (U+202F)
-    assert "2\u202f342.99 ₽" in html  # 2037.38 + 15 %
-    assert "1\u202f604.79 ₽" in html  # 1395.47 + 15 %
+    assert "2\u202f444.86 ₽" in html  # 2037.38 + 20 %
+    assert "1\u202f674.56 ₽" in html  # 1395.47 + 20 %
     assert "2\u202f037" not in html  # цена поставщика не показывается
     assert "01.11" in html  # срок +1 день
     assert "заказ до 27.10 15:00" in html
@@ -168,7 +168,7 @@ def test_foreign_currency_is_displayed_and_cannot_be_added(monkeypatch):
     client = make_client(monkeypatch, {"TOYOTA": [eur], "DAIHATSU": []})
     try:
         html = client.get("/search?q=ABC").text
-        assert "115.00 EUR" in html and "115.00 ₽" not in html
+        assert "120.00 EUR" in html and "120.00 ₽" not in html
         assert 'data-offer-key="EUR-key"' not in html
     finally:
         app.dependency_overrides.clear()

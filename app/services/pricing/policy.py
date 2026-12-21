@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
+from app.config import DEFAULT_PRICE_MARKUP_PERCENT
 from app.services.pricing.base import Offer
 
 _CENT = Decimal("0.01")
@@ -11,7 +12,7 @@ _CENT = Decimal("0.01")
 
 @dataclass(frozen=True)
 class PricePolicy:
-    markup_percent: Decimal = Decimal(15)
+    markup_percent: Decimal = Decimal(DEFAULT_PRICE_MARKUP_PERCENT)
     extra_days: int = 1
 
     @classmethod

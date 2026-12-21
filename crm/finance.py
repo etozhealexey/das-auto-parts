@@ -245,10 +245,11 @@ async def supplier_statement(session, customer_id):
             .order_by(CashEntry.id.desc())
         )
     ).all()
-    charged = sum((total for receipt, total in receipts), Decimal(0))
+    charged = sum((total for _, total, _ in receipts), Decimal(0))
     paid = sum((e.amount if e.kind == "expense" else -e.amount for e in cash), Decimal(0))
     return {
         "supplier_receipts": receipts,
+        "supplier_unpriced": sum(missing for _, _, missing in receipts),
         "supplier_cash": cash,
         "supplier_charged": charged,
         "supplier_paid": paid,

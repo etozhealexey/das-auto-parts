@@ -5,7 +5,9 @@ from decimal import Decimal
 
 import pytest
 
+from app.config import Settings
 from app.services.pricing.policy import PricePolicy
+from app.services.pricing.service import build_policy
 from tests.helpers import MSK, dt, make_offer
 
 
@@ -24,12 +26,12 @@ from tests.helpers import MSK, dt, make_offer
     ],
 )
 def test_client_price_markup_15_rounds_half_up_to_kopeck(supplier, client):
-    assert PricePolicy().client_price(supplier) == Decimal(client)
+    assert PricePolicy.from_values(15, 1).client_price(supplier) == Decimal(client)
 
 
 def test_client_price_accepts_decimal_and_float_equally():
     policy = PricePolicy()
-    assert policy.client_price(Decimal("2037.38")) == policy.client_price(2037.38) == Decimal("2342.99")
+    assert policy.client_price(Decimal("2037.38")) == policy.client_price(2037.38) == Decimal("2444.86")
 
 
 @pytest.mark.parametrize(
@@ -48,7 +50,7 @@ def test_client_price_markup_zero_only_rounds(supplier, client):
 
 def test_client_price_result_has_two_decimals():
     price = PricePolicy().client_price(123.4)
-    assert price == Decimal("141.91")
+    assert price == Decimal("148.08")
     assert price.as_tuple().exponent == -2
 
 
@@ -57,7 +59,13 @@ def test_from_values_converts_settings_types():
     assert policy.markup_percent == Decimal("15.0")
     assert policy.extra_days == 1
     assert PricePolicy.from_values("12.5", "2") == PricePolicy(Decimal("12.5"), 2)
-    assert PricePolicy().markup_percent == Decimal(15) and PricePolicy().extra_days == 1
+
+
+def test_default_markup_for_storefront_and_standalone_policy(monkeypatch):
+    monkeypatch.delenv("PRICE_MARKUP_PERCENT")
+    policy = build_policy(Settings(_env_file=None))
+    assert policy.client_price(100) == Decimal("120.00")
+    assert PricePolicy() == policy
 
 
 def test_client_date_shifts_by_extra_days_and_keeps_timezone():
@@ -76,7 +84,7 @@ def test_apply_sets_client_price_and_keeps_supplier_price():
     offer = make_offer(price=2037.38, delivery_time=dt(31), delivery_time_max=dt(31), order_before=dt(27, 15))
     client = PricePolicy().apply(offer)
 
-    assert client.price == 2342.99
+    assert client.price == 2444.86
     assert isinstance(client.price, float)
     assert client.supplier_price == 2037.38
     assert client.delivery_time == dt(1, month=11)
@@ -100,7 +108,7 @@ def test_apply_is_idempotent():
     once = policy.apply(offer)
     twice = policy.apply(once)
     assert twice is once
-    assert twice.price == 2342.99
+    assert twice.price == 2444.86
     assert twice.supplier_price == 2037.38
     assert twice.delivery_time == dt(1, month=11)
 

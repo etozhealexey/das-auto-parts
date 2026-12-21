@@ -345,6 +345,9 @@ class CartItem(Base):
     # Preserve the original rows and quantities when consolidating legacy duplicate carts.
     merged_into_id: Mapped[int | None] = mapped_column(Integer)
     before_merge_qty: Mapped[int | None] = mapped_column(Integer)
+    limits_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    checked_amount: Mapped[int | None] = mapped_column(Integer)
+    checked_packing: Mapped[int | None] = mapped_column(Integer)
     offer_digest: Mapped[str] = mapped_column(String(64), default=cart_offer_digest)
     brand: Mapped[str] = mapped_column(String(150))
     code: Mapped[str] = mapped_column(String(100))

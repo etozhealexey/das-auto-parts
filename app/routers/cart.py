@@ -13,6 +13,7 @@ from app.receipt_consent import CHECKOUT_RECEIPT_VERSION, RECEIPT_CONSENT_TEXT
 from app.routers.acquiring import start_order_payment
 from app.services import cart as cart_service
 from app.services.cart import CartError, CheckoutForm, CheckoutReview
+from app.services.checkout_review import delivery_range
 from app.services.pricing import get_pricing_service
 from app.services.supplier_orders import send_order_by_id
 from app.templating import templates
@@ -23,7 +24,7 @@ router = APIRouter()
 def render(request: Request, template: str, status_code: int = 200, **context):
     if template in ("checkout.html", "cart.html"):
         context["cart_version"] = cart_service.cart_version(context["items"])
-        context["delivery_range"] = cart_service.delivery_range
+        context["delivery_range"] = delivery_range
     if template == "checkout.html":
         context["payment_options"] = cart_service.checkout_payment_options()
         if cart_service.checkout_offers_single_receipt():
@@ -142,6 +143,15 @@ async def cart_update(
     token = request.session.get("cart_token")
     try:
         await cart_service.set_qty(session, customer, token, payload.item_id, payload.qty)
+    except cart_service.CartQuantityError as exc:
+        if _wants_json(request):
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        items = await cart_service.get_cart_items(session, customer, token)
+        return render(
+            request, "cart.html", active=None, customer=customer, items=items,
+            total=cart_service.cart_total(items), quantity_error=str(exc),
+            quantity_item_id=payload.item_id, status_code=409,
+        )
     except CartError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     if _wants_json(request):

@@ -1,0 +1,23 @@
+[Unit]
+Description=Das-Auto-Parts availability and order monitoring
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dasauto
+Group=dasauto
+WorkingDirectory=/srv/das-auto-parts
+ExecStart=/srv/das-auto-parts/.venv/bin/python -m scripts.shop_monitor
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=60
+MemoryMax=192M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -16,7 +16,6 @@ from app.routers.catalog import BrandCount, group_brands, page_numbers, stock_te
 from app.services.pricelist import catalog
 from app.services.pricelist.categories import CATEGORY_BY_SLUG
 from app.services.pricing.base import normalize_code
-from app.services.pricing.policy import PricePolicy
 from app.templating import templates
 from tests.pricelist_samples import sqlite_sessionmaker
 
@@ -253,8 +252,7 @@ def test_search_without_query_redirects_to_catalog(client):
 
 def test_rows_show_client_price_stock_and_buy_link_without_supplier(client):
     html = get_ok(client, "/catalog/brand/kayaba")
-    expected = PricePolicy(markup_percent=Decimal(15)).client_price(Decimal("7064.47"))
-    assert expected == Decimal("8124.14")
+    expected = Decimal("8477.36")  # 7064.47 × 1.20
     assert f'<td class="price">{money(expected)}</td>' in html
     assert money(Decimal("7064.47")) not in html and "7064" not in html  # закупочной цены нет
     assert SUPPLIER not in html and "Поставщик" not in html
@@ -267,7 +265,7 @@ def test_rows_show_client_price_stock_and_buy_link_without_supplier(client):
 
     html = get_ok(client, "/catalog/category/oils")
     assert "По прайсу: больше 10 шт." in html and "кратно 4" in html
-    assert money(Decimal("6773.50")) in html and money(Decimal("5890.00")) not in html
+    assert money(Decimal("7068.00")) in html and money(Decimal("5890.00")) not in html
 
     html = get_ok(client, "/catalog/brand/delo-tekhniki")
     assert "По прайсу: 6 шт." in html  # «штука» из прайса показываем как «шт.»

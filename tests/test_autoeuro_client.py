@@ -109,6 +109,39 @@ async def test_search_items_ignores_non_dict_rows_and_empty_data(provider, fake_
 # --- ошибки ---------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("action", ["search_brands", "search_items"])
+@pytest.mark.parametrize("payload", [{"META": {}}, {"DATA": {}}, {"DATA": "error"}, []])
+async def test_malformed_search_response_keeps_cache(provider, fake_api, action, payload):
+    from sqlalchemy import select
+
+    from app.models import PriceOffer
+    from app.services.pricing.policy import PricePolicy
+    from app.services.pricing.service import PricingService
+    from tests.pricelist_samples import sqlite_sessionmaker
+
+    service = PricingService(provider, timedelta(0), PricePolicy())
+    fake_api.data["search_brands"] = [{"brand": "TOYOTA"}]
+    async with sqlite_sessionmaker() as factory:
+        async with factory() as session:
+            initial = await service.search_by_code(session, "0446533471")
+            assert initial
+        fake_api.raw_responses[action] = httpx.Response(200, json=payload)
+        async with factory() as session:
+            with pytest.raises(PriceProviderError, match=action):
+                await service.search_by_code(session, "0446533471")
+        async with factory() as session:
+            keys = await session.scalars(select(PriceOffer.offer_key).order_by(PriceOffer.id))
+            assert keys.all() == [offer.offer_key for offer in initial]
+
+
+@pytest.mark.parametrize("data", [[], None])
+async def test_search_accepts_explicitly_empty_data(provider, fake_api, data):
+    fake_api.data["search_brands"] = data
+    fake_api.data["search_items"] = data
+    assert await provider.search_brands("0446533471") == []
+    assert await provider.search_items("TOYOTA", "0446533471") == []
+
+
 async def test_error_payload_raises_provider_error_with_code(provider, fake_api):
     fake_api.errors["search_brands"] = {"code": 403, "message": "Неверный ключ доступа"}
     with pytest.raises(PriceProviderError) as info:

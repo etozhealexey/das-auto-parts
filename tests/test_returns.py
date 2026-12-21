@@ -70,7 +70,7 @@ def test_return_form_and_idempotent_submit_preserve_order_and_payments(ordered, 
     async def totals():
         async with db_sessionmaker() as session:
             order = await session.get(Order, 1)
-            assert order.status == "new" and order.total == Decimal("7028.97")
+            assert order.status == "new" and order.total == Decimal("7334.58")
             assert await session.scalar(select(func.count(Payment.id))) == 0
 
     asyncio.run(totals())

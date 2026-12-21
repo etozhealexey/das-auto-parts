@@ -230,3 +230,41 @@ def test_revoked_session_can_submit_form_after_cart_load(client, outbox, db_sess
         assert result.status_code == 303 and result.headers["location"] == "/login?password_reset=1"
     else:
         assert result.status_code == 200 and len(outbox) == 1
+
+
+@pytest.mark.parametrize("success_at", [2, 3, None])
+def test_transient_mail_failure_retries_same_link(
+    client, outbox, monkeypatch, success_at, caplog
+):
+    monkeypatch.setattr("app.routers.password_reset.RETRY_DELAYS", (0, 0), raising=False)
+
+    async def send(address, token):
+        outbox.append((address, token))
+        return len(outbox) == success_at
+
+    monkeypatch.setattr("app.routers.password_reset.send_password_reset_email", send)
+    response = submit(client, "/forgot-password", email=EMAIL)
+    assert response.status_code == 200
+    assert len(outbox) == (success_at or 3)
+    assert len(set(outbox)) == 1
+    assert outbox[0][1] not in caplog.text and EMAIL not in caplog.text
+    if success_at:
+        response = submit(
+            client, "/reset-password", token=outbox[0][1], password=NEW_PASSWORD,
+            password2=NEW_PASSWORD,
+        )
+        assert response.status_code == 303
+
+
+def test_mail_retry_skips_superseded_token(client, outbox, monkeypatch, db_sessionmaker):
+    monkeypatch.setattr("app.routers.password_reset.RETRY_DELAYS", (0, 0), raising=False)
+
+    async def invalidated(address, token):
+        outbox.append((address, token))
+        async with db_sessionmaker.begin() as session:
+            await session.execute(update(Customer).values(reset_token_hash=None))
+        return False
+
+    monkeypatch.setattr("app.routers.password_reset.send_password_reset_email", invalidated)
+    request_link(client, outbox)
+    assert len(outbox) == 1

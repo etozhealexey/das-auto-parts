@@ -14,9 +14,11 @@ import httpx
 
 from app.config import Settings
 from app.models import OrderItem
+from app.services.tbank_status import RANK, SETTLED
 
 logger = logging.getLogger(__name__)
 
+MAX_RECEIPT_LINES = 100
 _API = "https://securepay.tinkoff.ru/v2"
 _FORM_HOSTS = {
     "pay.tbank-online.com",  # Форма из ответа рабочего терминала на Init.
@@ -29,6 +31,10 @@ _FORM_HOSTS = {
 
 class TBankError(Exception):
     """Безопасное для журналирования сообщение без данных терминала или платежной формы."""
+
+
+class _OrderNotFound(TBankError):
+    """CheckOrder вернул 335 именно для запрошенных рабочего терминала и заказа."""
 
 
 class TBankInitNotSent(TBankError):
@@ -229,7 +235,7 @@ class TBankClient:
         elif single_receipt:
             raise TBankInitNotSent("Выбранный способ выдачи чека недоступен")
         ffd = self.settings.tbank_receipt_ffd
-        if not items or (bank_receipt and len(items) > 100):
+        if not items or (bank_receipt and len(items) > MAX_RECEIPT_LINES):
             raise TBankInitNotSent("Недопустимое количество строк чека")
         total = 0
         lines = []
@@ -313,6 +319,18 @@ class TBankClient:
         # Сбой самой кассы (311/312) оставляет исход неизвестным.
         # https://developer.tbank.ru/eacq/intro/errors/error-codes
         code = str(result.get("ErrorCode"))
+        has_payment = any(k in result for k in ("PaymentId", "PaymentURL", "Status"))
+        if self.is_live and method == "CheckOrder" and result.get("Payments", []) == []:
+            if has_payment:
+                raise _invalid()
+            if (
+                result.get("Success") is False
+                and code == "335"
+                and result.get("TerminalKey") == self.terminal_key
+                and result.get("OrderId") == fields["OrderId"]
+                and "Amount" not in result
+            ):
+                raise _OrderNotFound()
         if method == "Init" and result.get("Success") is False:
             safe_code = code if re.fullmatch(r"[0-9]{1,6}", code) else "unknown"
             logger.warning("Т-Банк отклонил Init (ErrorCode=%s)", safe_code)
@@ -329,7 +347,7 @@ class TBankClient:
                 "Amount" not in result
                 or (type(result["Amount"]) is int and result["Amount"] == fields["Amount"])
             )
-            and not any(k in result for k in ("PaymentId", "PaymentURL", "Status"))
+            and not has_payment
         ):
             raise TBankInitNotSent("Т-Банк отклонил запрос Init")
         if result.get("Success") is not True or str(result.get("ErrorCode")) != "0":
@@ -395,23 +413,41 @@ class TBankClient:
         return payment
 
     async def check_order(self, order_id: str) -> list[BankPayment]:
-        result = await self._post("CheckOrder", {"OrderId": _order_id(order_id)})
+        try:
+            result = await self._post("CheckOrder", {"OrderId": _order_id(order_id)})
+        except _OrderNotFound:
+            return []
         entries = result.get("Payments")
         if result.get("OrderId") != order_id or not isinstance(entries, list):
             raise _invalid()
-        if len(entries) == 1 and isinstance(entries[0], dict) and "Amount" not in entries[0]:
+        for row in entries:
+            if (
+                not isinstance(row, dict)
+                or row.get("OrderId", order_id) != order_id
+                or row.get("TerminalKey", self.terminal_key) != self.terminal_key
+            ):
+                raise _invalid()
+        if len(entries) == 1 and "Amount" not in entries[0]:
             # В CheckOrder сумма необязательна. GetState возвращает сумму и актуальное состояние.
             row = entries[0]
-            if "Status" not in row or "Success" not in row:
+            status = row.get("Status")
+            success = row.get("Success")
+            if (
+                not isinstance(status, str)
+                or status not in RANK
+                or (type(success) is not bool and success not in ("true", "false"))
+            ):
                 raise _invalid()
             payment = await self.get_state(_payment_id(row.get("PaymentId")))
-            if payment.order_id != order_id:
+            # Недостающая сумма не позволяет провести оплату из CheckOrder.
+            # Если GetState противоречит расчёту, запрещаем повтор до новой сверки.
+            if payment.order_id != order_id or (
+                status in SETTLED and RANK.get(payment.status, -1) < RANK[status]
+            ):
                 raise _invalid()
             return [payment]
         payments = []
         for fields in entries:
-            if not isinstance(fields, dict):
-                raise _invalid()
             # В схеме CheckOrder поле строковое, в примере — булево.
             if fields.get("Success") in ("true", "false"):
                 fields = {**fields, "Success": fields["Success"] == "true"}

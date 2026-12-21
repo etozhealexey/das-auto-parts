@@ -7,7 +7,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import get_session
 from app.models import Customer
 from crm.common import audit, finish, integer, manager, money, mutation, redirect, render, text
-from crm.inventory import correct_receipt, document, move_stock, receipt_corrections
+from crm.inventory import (
+    correct_receipt,
+    document,
+    move_stock,
+    receipt_corrections,
+    supplier_receipts,
+)
 from crm.models import Product, Stock, StockDocument, StockMovement, Warehouse
 
 router = APIRouter()
@@ -106,7 +112,11 @@ async def stock_create(
         qty = integer(raw_qty, 1 if kind == "receipt" else -100000, 100000)
         if qty == 0:
             raise HTTPException(422, "Количество не может быть нулевым")
-        await move_stock(session, result, product_id, qty, money(raw_cost or 0))
+        # Прежняя форма сама подставляла ноль вместо пустой закупки.
+        cost = money(raw_cost) if raw_cost else None
+        if cost == 0 and data.get("cost_input") != "explicit":
+            cost = None
+        await move_stock(session, result, product_id, qty, cost)
     audit(session, user, "stock.create", result.id, kind=kind)
     return await finish(session, op, f"/crm/stock/{result.id}")
 
@@ -134,6 +144,13 @@ async def stock_detail(
     )
     warehouse = await session.get(Warehouse, item.warehouse_id)
     party = await session.get(Customer, item.party_id) if item.party_id else None
+    supplier_total = None
+    if item.kind == "receipt_correction":
+        _, amount, missing = (
+            await session.execute(supplier_receipts().where(StockDocument.id == item.id))
+        ).one()
+        if not missing:
+            supplier_total = amount
     return render(
         request,
         user,
@@ -145,10 +162,10 @@ async def stock_detail(
         party=party,
         correction_version=version,
         corrected=corrected,
-        supplier_total=sum(
-            (r.supplier_amount for r, _ in lines if r.supplier_amount is not None), Decimal(0)
-        ),
-        total=sum((r.value for r, p in lines), Decimal(0)),
+        supplier_total=supplier_total,
+        total=sum((r.value for r, _ in lines), Decimal(0))
+        if all(r.cost_known for r, _ in lines)
+        else None,
     )
 
 

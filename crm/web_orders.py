@@ -29,6 +29,7 @@ from crm.common import (
     text,
 )
 from crm.models import (
+    Audit,
     CashAccount,
     OrderLineMeta,
     OrderMeta,
@@ -36,6 +37,7 @@ from crm.models import (
     StockMovement,
     Warehouse,
 )
+from crm.report_profit import stock_issues
 
 router = APIRouter()
 
@@ -222,6 +224,16 @@ async def detail(
         )
     ).all()
     lock_reason = await orders.line_lock_reason(session, order, meta)
+    issues = (
+        await stock_issues(session, [order.id]) if any(m.issued for m in line_meta.values()) else {}
+    )
+    card_payment = (
+        await acquiring.payment_view(session, order.id, live=True)
+        if get_settings().tbank_live_enabled
+        and order.payment_method != PaymentMethod.CASH_ON_DELIVERY
+        and not (meta and meta.manual)
+        else None
+    )
     return render(
         request,
         user,
@@ -230,6 +242,7 @@ async def detail(
         order=order,
         meta=meta,
         line_meta=line_meta,
+        unpriced_issues={item_id for item_id, issue in issues.items() if not issue.cost_known},
         line_lock_reason=lock_reason,
         linked_receipts=await purchase_costs.linked_receipts(
             session, [m.item_id for m in line_meta.values() if m.cost_receipt_movement_id]
@@ -237,7 +250,7 @@ async def detail(
         receipt_selectable={
             i.id
             for i in order.items
-            if purchase_costs.can_link_receipt(order, meta, i, line_meta.get(i.id), lock_reason)
+            if purchase_costs.can_link_receipt(order, meta, i, line_meta.get(i.id))
         },
         warehouses={w.id: w.name for w in warehouses},
         accounts=accounts,
@@ -248,20 +261,27 @@ async def detail(
                     LivePaymentAttempt.payment_id,
                     LivePaymentAttempt.receipt_method,
                     LivePaymentAttempt.status,
+                    select(Audit.id)
+                    .where(
+                        Audit.action == "tbank.release",
+                        Audit.entity == str(order.id),
+                        Audit.details["bank_order_id"].as_string()
+                        == LivePaymentAttempt.bank_order_id,
+                    )
+                    .exists()
+                    .label("after_release"),
                 )
                 .where(
                     LivePaymentAttempt.order_id == order.id,
                     LivePaymentAttempt.booked_payment_id.is_not(None),
-                    LivePaymentAttempt.receipt_method.is_not(None),
                 )
                 .order_by(LivePaymentAttempt.id)
             )
         ).all(),
-        card_payment=(
-            await acquiring.payment_view(session, order.id, live=True)
-            if get_settings().tbank_live_enabled
-            and order.payment_method != PaymentMethod.CASH_ON_DELIVERY
-            and not (meta and meta.manual)
+        card_payment=card_payment,
+        unresolved_init=(
+            await acquiring.unresolved_init(session, order)
+            if card_payment and card_payment.awaiting_result
             else None
         ),
         start=local(meta.start if meta else order.created_at).strftime("%Y-%m-%dT%H:%M"),
@@ -321,8 +341,7 @@ async def receipt_line(session, order, meta, item_id):
     if item is None:
         raise HTTPException(404, "Позиция не найдена")
     line = await session.get(OrderLineMeta, item.id)
-    lock_reason = await orders.line_lock_reason(session, order, meta)
-    if not purchase_costs.can_link_receipt(order, meta, item, line, lock_reason):
+    if not purchase_costs.can_link_receipt(order, meta, item, line):
         raise HTTPException(409, "Выбор прихода для этой позиции недоступен")
     return item, line
 

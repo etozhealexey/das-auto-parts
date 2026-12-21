@@ -151,6 +151,14 @@ class AutoEuroProvider:
             raise PriceProviderError(f"autoeuro: {message or 'ошибка'}", code=_to_int(code))
         if response.status_code >= 400:
             raise PriceProviderError(f"autoeuro: HTTP {response.status_code}")
+        if action in ("search_brands", "search_items"):
+            # Явные [] и null поддерживаются. Пропущенное DATA не подтверждает пустую выдачу.
+            if not isinstance(payload, dict) or "DATA" not in payload:
+                raise PriceProviderError(f"autoeuro: в ответе {action} нет DATA")
+            rows = payload["DATA"]
+            if rows is not None and not isinstance(rows, list):
+                raise PriceProviderError(f"autoeuro: некорректное DATA в ответе {action}")
+            return rows
         return payload.get("DATA") if isinstance(payload, dict) else payload
 
     async def get_deliveries(self) -> list[dict[str, Any]]:

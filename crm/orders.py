@@ -13,7 +13,7 @@ from crm.common import STATUS, audit, check_version, integer, money, rounded, te
 from crm.finance import guard_charge_reduction
 from crm.inventory import document, move_stock
 from crm.models import OrderLineMeta, OrderMeta, Product, Stock, Warehouse
-from crm.purchase_costs import validate_sale_receipts
+from crm.purchase_costs import receipt_costs_for_items, validate_sale_receipts
 
 
 def code_key(value):
@@ -211,10 +211,12 @@ async def save_order(session, user, order, meta, data):
                 .order_by(OrderLineMeta.warehouse_id, OrderLineMeta.product_id)
             )
         ).all()
-        await validate_sale_receipts(session, lines)
+        purchases = await validate_sale_receipts(session, lines)
         docs = {}
         items = {i.id: i for i in order.items}
         for line in lines:
+            if line.cost_receipt_movement_id:
+                items[line.item_id].supplier_price = purchases[line.cost_receipt_movement_id]
             if line.warehouse_id and not line.issued:
                 if line.warehouse_id not in docs:
                     docs[line.warehouse_id] = await document(
@@ -229,7 +231,7 @@ async def save_order(session, user, order, meta, data):
                 cost = await move_stock(
                     session, docs[line.warehouse_id], line.product_id, -item.qty, Decimal(0)
                 )
-                item.supplier_price = rounded(cost / item.qty)
+                item.supplier_price = rounded(cost / item.qty) if cost is not None else Decimal(0)
                 line.issued = True
     if status in ("done", "shipped") and order.status not in ("done", "shipped"):
         meta.completed_at = datetime.now(UTC)
@@ -338,6 +340,15 @@ async def change_source(session, item, line, data):
         if data.get("detach_receipt") != "yes":
             raise HTTPException(409, "Подтвердите снятие привязки к приходу")
         details["detached_receipt_movement_id"] = line.cost_receipt_movement_id
+        # Старые версии сохраняли цену прихода в строке до отгрузки.
+        if item.supplier_price:
+            choice = data.get("detach_cost")
+            if choice not in ("manual", "remove"):
+                raise HTTPException(409, "Укажите, сохранить ли закупку после отвязки прихода")
+            details["detach_cost"] = choice
+            if choice == "remove":
+                details["removed_cost"] = str(item.supplier_price)
+                item.supplier_price = Decimal(0)
         line.cost_receipt_movement_id = None
     line.warehouse_id = warehouse_id
     item.supplier = source_label(warehouse_id)
@@ -365,7 +376,10 @@ async def edit_line(session, user, order, meta, item_id, data):
         if action in ("prices", "save"):
             line.base_price = money(data.get("price"))
             cost = money(data.get("cost"))
-            if cost != item.supplier_price:
+            current = item.supplier_price
+            if line.cost_receipt_movement_id:
+                current = (await receipt_costs_for_items(session, [item.id]))[item.id]
+            if cost != current:
                 line.cost_receipt_movement_id = None
                 item.supplier_price = cost
     else:

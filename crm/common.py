@@ -154,7 +154,7 @@ def audit(session, user, action, entity, **details):
     session.add(Audit(actor_id=user.id, action=action, entity=str(entity), details=details))
 
 
-async def mutation(request, session, user, action):
+async def mutation(request, session, user, action, *, preflight=False):
     data = await form_data(request)
     key = text(data, "request_key", 32, True)
     if not re.fullmatch("[a-f0-9]{32}", key):
@@ -191,7 +191,8 @@ async def mutation(request, session, user, action):
             raise HTTPException(409, "Эта форма уже использована. Обновите страницу")
         return data, operation, True
     operation = Operation(key=key, actor_id=user.id, action=action, digest=digest)
-    session.add(operation)
+    if not preflight:
+        session.add(operation)
     return data, operation, False
 
 

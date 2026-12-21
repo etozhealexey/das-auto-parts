@@ -22,13 +22,33 @@
         <strong>{{ (balance if balance>=0 else -balance)|money }}</strong></span>
     </div>
   </div>
+  {% if unresolved_init %}
+    <details class="panel">
+      <summary>Сверить незавершённую оплату с Т-Банком</summary>
+      <p>Заказ в банке <code>{{ unresolved_init.bank_order_id }}</code> от {{ unresolved_init.created_at|date('%d.%m.%Y %H:%M') }} на {{ order.total|money }}.</p>
+      <p>Уточните в Т-Банке по этому номеру, что платёж не создан и списание невозможно. Пустого списка операций недостаточно.</p>
+      <form method="post" action="/crm/orders/{{ order.id }}/payments/tbank/reconcile" class="grid-form">
+        {{ hidden() }}
+        <input type="hidden" name="bank_order_id" value="{{ unresolved_init.bank_order_id }}">
+        <label class="wide">Номер обращения или подтверждения Т-Банка<input name="bank_reference" required maxlength="150"></label>
+        <label class="wide"><input type="checkbox" name="confirmed_absent" value="yes" required> Банк подтвердил, что платёж не создан и списание невозможно</label>
+        <p class="wide">После повторной проверки можно будет принять оплату вручную или отменить заказ. Снятие резерва само по себе не разрешает повторную онлайн-оплату.</p>
+        <div class="wide"><button>Проверить в банке и снять резерв</button></div>
+      </form>
+    </details>
+  {% endif %}
   {% for receipt in booked_bank_receipts %}
+    {% if receipt.after_release %}
+      <p class="panel form-error">Банк подтвердил платёж после снятия резерва (№{{ receipt.payment_id }}). Сверьте выписку с кассой и проверьте, нет ли двойной оплаты.</p>
+    {% endif %}
+    {% if receipt.receipt_method %}
     <p class="panel">Платёж Т-Банка №{{ receipt.payment_id }}.
       {{ 'Чек предоплаты.' if receipt.receipt_method == 'full_prepayment' else 'Чек полного расчёта.' }}
       {% if receipt.status != 'CONFIRMED' %}Сверьте возврат или отмену по этому платежу с данными кассы.
       {% elif receipt.receipt_method == 'full_prepayment' %}При передаче товара оформите чек зачёта предоплаты.
       {% else %}Закрывающий чек при передаче товара не требуется.{% endif %}
     </p>
+    {% endif %}
   {% endfor %}
   {% if card_payment and card_payment.needs_refund_review %}
     <p class="panel">Сверьте сумму и дату возврата с выпиской Т-Банка. Проверьте уже проведённые операции и отразите фактический возврат в СРМ.</p>
@@ -150,6 +170,13 @@
                       </label>
                       {% if receipt %}
                         <label><input type="checkbox" name="detach_receipt" value="yes"> При выборе склада снять привязку к приходу №{{ receipt.id }}</label>
+                        {% if i.supplier_price %}
+                          <label>Ранее сохранённая закупка {{ i.supplier_price|money }} после отвязки<select name="detach_cost">
+                            <option value="">Выберите действие</option>
+                            <option value="remove">Убрать прежнюю закупку</option>
+                            <option value="manual">Сохранить как ручную цену</option>
+                          </select></label>
+                        {% endif %}
                       {% endif %}
                       <p class="muted">При отгрузке со склада закупка пересчитается по средней стоимости.</p>
                       <button type="submit" class="light">Сохранить источник</button>
@@ -158,10 +185,10 @@
                 {% endif %}
               </td>
               <td>
-                {% if not i.supplier_price and not receipt and i.id in receipt_selectable %}
+                {% if i.id in unpriced_issues or (not i.supplier_price and not receipt and i.id in receipt_selectable) %}
                   Не указана
                 {% else %}
-                  {{ (i.supplier_price or (receipt.cost if receipt else 0))|money }}
+                  {{ (receipt.cost if receipt else i.supplier_price)|money }}
                 {% endif %}
                 {% if receipt %}
                   <br><a href="/crm/stock/{{ receipt.id }}">Приход №{{ receipt.id }} · {{ receipt.reference }}</a>
@@ -197,7 +224,7 @@
                       <input type="hidden" name="line_action" value="prices">
                       <label>Цена до скидки<input name="price" type="number" min="0" step="0.01" value="{{ line_meta[i.id].base_price }}" required>
                       </label>
-                      <label>Закупка<input name="cost" type="number" min="0" step="0.01" value="{{ i.supplier_price }}" required>
+                      <label>Закупка<input name="cost" type="number" min="0" step="0.01" value="{{ receipt.cost if receipt else i.supplier_price }}" required>
                       </label>
                       <button type="submit">Сохранить</button>
                     </form>

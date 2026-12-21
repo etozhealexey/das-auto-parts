@@ -124,8 +124,8 @@ def test_anonymous_cart_add_count_and_markup(client):
     assert r.json()["count"] == 3
     page = client.get("/cart")
     assert page.status_code == 200
-    assert "2 342.99 ₽" in page.text  # 2037.38 × 1.15 = 2342.99, копейки видны
-    assert "7 028.97 ₽" in page.text  # 3 шт.
+    assert "2 444.86 ₽" in page.text  # 2037.38 × 1.20 = 2444.86, копейки видны
+    assert "7 334.58 ₽" in page.text  # 3 шт.
     assert "Поставщик" not in page.text and "Партнёр Авто-Евро" not in page.text
 
 
@@ -175,7 +175,7 @@ def test_checkout_requires_login_and_keeps_cart_after_login(client, db_sessionma
     assert "DAP-10001" in detail.text and "В работе" in detail.text
     # фоновая отправка поставщику отработала после ответа; локально выключена настройкой
     assert "В работе" in detail.text and "SUPPLIER_ORDERS_ENABLED" not in detail.text
-    assert "4 685.98 ₽" in detail.text  # 2 × 2342.99 = 4685.98
+    assert "4 889.72 ₽" in detail.text  # 2 × 2444.86 = 4889.72
     assert "Поставщик" not in detail.text and "Партнёр Авто-Евро" not in detail.text
     assert client.get("/api/v1/cart/count").json() == {"count": 0}
     assert client.get("/checkout", follow_redirects=False).headers["location"] == "/cart"
@@ -257,8 +257,8 @@ def test_checkout_price_change_requires_new_confirmation(client, checkout_provid
     checkout_provider.offers[0].price = 2100.01
     response = shop_post(client, "/checkout", data={**CHECKOUT_FORM, "comment": "Сохранить комментарий"})
     assert response.status_code == 409
-    assert "2342.99 ₽ на 2415.01 ₽" in response.text
-    assert "4830.02 ₽" in response.text
+    assert "2444.86 ₽ на 2520.01 ₽" in response.text
+    assert "5040.02 ₽" in response.text
     assert "Сохранить комментарий" in response.text
     assert order_count(db_sessionmaker) == 0
     assert client.get("/api/v1/cart/count").json()["count"] == 2
@@ -272,7 +272,7 @@ def test_checkout_price_change_requires_new_confirmation(client, checkout_provid
         async with db_sessionmaker() as session:
             order = await session.scalar(select(Order))
             return order.total
-    assert asyncio.run(amounts()) == Decimal("4830.02")
+    assert asyncio.run(amounts()) == Decimal("5040.02")
 
 
 @pytest.mark.parametrize("kind", ["shortage", "missing", "packing", "currency", "error", "wrong_brand"])
@@ -326,7 +326,7 @@ def test_checkout_error_keeps_original_cart_prices(client, checkout_provider, db
         async with db_sessionmaker() as session:
             item = await session.scalar(select(CartItem))
             return item.price
-    assert asyncio.run(price()) == Decimal("2342.99")
+    assert asyncio.run(price()) == Decimal("2444.86")
     checkout_provider.error = False
     assert shop_post(client, "/checkout", data=CHECKOUT_FORM, follow_redirects=False).status_code == 303
 
@@ -418,7 +418,7 @@ def test_add_uses_latest_exact_offer_and_provider(client, db_sessionmaker):
         from sqlalchemy import select
         async with db_sessionmaker() as session:
             item = await session.scalar(select(CartItem))
-            assert item.price == Decimal("3450.00")
+            assert item.price == Decimal("3600.00")
             assert item.offer_key == OFFER_KEY and item.provider == "demo"
     asyncio.run(check())
 
@@ -578,7 +578,7 @@ def test_checkout_keeps_chosen_payment_method(
         async with db_sessionmaker() as session:
             order = await session.get(Order, 1)
             assert order.payment_method == method
-            assert order.total == Decimal("4830.02")
+            assert order.total == Decimal("5040.02")
             assert order.address == CHECKOUT_FORM["address"]
             assert order.receipt_consent_version == ("single-v2" if method == "online_card" else None)
             assert (order.receipt_consented_at is not None) == (method == "online_card")

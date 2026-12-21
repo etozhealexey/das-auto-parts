@@ -25,7 +25,7 @@
     if (add) {
       const container=add.closest("form").querySelector(".stock-lines");
       const line=container.querySelector(".stock-line").cloneNode(true);
-      line.querySelectorAll("input").forEach(i => {i.value=i.name==="qty"?"1":i.name==="cost"?"0":"";});
+      line.querySelectorAll("input").forEach(i => {i.value=i.name==="qty"?"1":"";});
       line.querySelector("select").replaceChildren(new Option("Выберите товар", ""));
       line.querySelector(".picker-message").textContent="";
       container.append(line);
@@ -90,6 +90,8 @@
     for(const key of ["code","brand","name"]){const input=container.querySelector('[name="'+key+'"]');if(input)input.readOnly=Boolean(raw);}
     if(!raw)return;
     const p=JSON.parse(raw);
+    // В старом справочнике 0 заменял пустую закупку. Бесплатный приход подтверждают вручную.
+    if(container.matches(".stock-line") && Number(p.cost)===0)p.cost="";
     for(const key of ["code","brand","name","price","cost"]){const input=container.querySelector('[name="'+key+'"]');if(input)input.value=p[key];}
   });
 })();

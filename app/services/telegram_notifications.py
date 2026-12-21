@@ -167,6 +167,12 @@ async def _send(
     event: Notification,
     items: Sequence[OrderItem],
 ):
+    method, body = _order_request(settings, event, items)
+    await send_to_group(transport, settings, method, **body)
+
+
+async def send_to_group(transport, settings, method, **body):
+    """Отправка только в настроенную закрытую группу с проверкой перед каждым сообщением."""
     token = settings.telegram_bot_token.get_secret_value()
     context_token = _telegram_request.set(True)
     try:
@@ -176,7 +182,6 @@ async def _send(
             )
             if private_group_id(chat) != int(settings.telegram_chat_id):
                 raise DeliveryError("адресат не подтверждён как закрытая группа")
-            method, body = _order_request(settings, event, items)
             message = await _api(transport, token, method, **body)
             if not isinstance(message, dict) or type(message.get("message_id")) is not int:
                 raise DeliveryError("Telegram не подтвердил отправку")

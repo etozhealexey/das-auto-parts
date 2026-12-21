@@ -242,9 +242,164 @@ def test_stock_source_requires_explicit_detach_of_linked_cost(crm, db_sessionmak
     assert 'name="detach_receipt"' in card.text
     changed = post(crm, path, {**change, "detach_receipt": "yes"})
     assert changed.status_code == 200 and "Приход №1" not in purchase_cell(changed)
-    assert "60.00" in purchase_cell(changed)
+    assert "60.00" not in purchase_cell(changed)
     assert choose(crm, oid, 1).status_code == 409
     closed = save(crm, oid, status="done")
     assert closed.status_code == 200 and "70.00" in purchase_cell(closed)
     assert query(db_sessionmaker, lambda s: s.get(Stock, (1, 1))).qty == 2
     assert "Накладная-1" in crm.get("/crm/stock/1").text
+
+
+def change_source(crm, oid, warehouse, **values):
+    return post(
+        crm,
+        f"/crm/orders/{oid}/lines/1",
+        {
+            "line_action": "source",
+            "version": version(crm, oid),
+            "warehouse_id": warehouse,
+            **values,
+        },
+    )
+
+
+def test_detaching_cancelled_receipt_drops_only_copied_cost(crm):
+    add_product(crm)
+    assert receipt(crm, qty=2, cost=60).status_code == 200
+    oid = make_order(crm)
+    assert line(crm, oid, product_id=1, cost="", price=100).status_code == 200
+    assert choose(crm, oid, 1).status_code == 200
+    correction = {"qty_1": 2, "version": 0, "reason": "Ошибка"}
+    assert post(crm, "/crm/stock/1/correct", correction).status_code == 200
+    assert change_source(crm, oid, "1", detach_receipt="yes").status_code == 200
+    back = change_source(crm, oid, "")
+    assert "Не указана" in purchase_cell(back) and "60.00" not in purchase_cell(back)
+    assert receipt(crm, qty=2, cost=75).status_code == 200
+    assert choose(crm, oid, 3).status_code == 200
+    assert save(crm, oid, status="done").status_code == 200
+    assert "Валовая прибыль;По всем строкам;;50.00" in crm.get("/crm/reports/export.csv").text
+
+
+def test_source_round_trip_preserves_manual_purchase(crm):
+    oid = make_order(crm)
+    assert line(crm, oid, cost=37).status_code == 200
+    assert change_source(crm, oid, "1", detach_receipt="yes").status_code == 200
+    assert "37.00" in purchase_cell(change_source(crm, oid, ""))
+
+
+def test_rejected_return_locks_composition_but_allows_replacing_bad_purchase(crm):
+    add_product(crm)
+    oid = make_order(crm)
+    assert line(crm, oid, product_id=1, cost="", price=100).status_code == 200
+    assert receipt(crm, qty=2, cost=60).status_code == 200
+    assert choose(crm, oid, 1).status_code == 200
+    assert save(crm, oid, status="new").status_code == 200
+    assert post(crm, f"/orders/{oid}/return", {"reason": "Возврат", "qty_1": 1}).status_code == 200
+    rejection = {"status": "rejected", "manager_comment": "Отозвана покупателем"}
+    assert post(crm, "/crm/returns/1", rejection).status_code == 200
+    correction = {"qty_1": 2, "version": 0, "reason": "Ошибка"}
+    assert post(crm, "/crm/stock/1/correct", correction).status_code == 200
+    assert save(crm, oid, status="shipped").status_code == 409
+    assert receipt(crm, qty=2, cost=75).status_code == 200
+    path = f"/crm/orders/{oid}/lines/1"
+    for action in ("quantity", "prices", "delete"):
+        values = {
+            "version": version(crm, oid),
+            "line_action": action,
+            "qty": 7,
+            "price": 5,
+            "cost": 2,
+        }
+        assert post(crm, path, values).status_code == 409
+    assert change_source(crm, oid, "1", detach_receipt="yes").status_code == 409
+    assert "Изменить приход" in purchase_cell(crm.get(f"/crm/orders/{oid}"))
+    assert crm.get(f"{path}/receipt").status_code == 200
+    assert choose(crm, oid, 3).status_code == 200
+    closed = save(crm, oid, status="shipped")
+    assert closed.status_code == 200 and "75.00" in purchase_cell(closed)
+    assert receipt(crm, qty=2, cost=90).status_code == 200
+    assert choose(crm, oid, 4).status_code == 409
+    assert "Валовая прибыль;По всем строкам;;50.00" in crm.get("/crm/reports/export.csv").text
+
+
+def test_detaching_preserves_manual_override_even_if_old_link_survives(crm, db_sessionmaker):
+    add_product(crm)
+    assert receipt(crm, qty=2, cost=60).status_code == 200
+    oid = make_order(crm)
+    assert line(crm, oid, product_id=1, cost="").status_code == 200
+    assert choose(crm, oid, 1).status_code == 200
+
+    async def override(session):
+        item = await session.get(OrderItem, 1)
+        item.supplier_price = Decimal("37.00")
+        await session.commit()
+
+    query(db_sessionmaker, override)
+    assert change_source(crm, oid, "1", detach_receipt="yes").status_code == 409
+    card = change_source(crm, oid, "1", detach_receipt="yes", detach_cost="manual")
+    assert card.status_code == 200 and "Приход" not in purchase_cell(card)
+    assert "37.00" in purchase_cell(change_source(crm, oid, ""))
+
+
+def test_old_link_requires_choice_before_removing_matching_price(crm, db_sessionmaker):
+    add_product(crm)
+    assert receipt(crm, qty=2, cost=60).status_code == 200
+    oid = make_order(crm)
+    assert line(crm, oid, product_id=1, cost="").status_code == 200
+    assert choose(crm, oid, 1).status_code == 200
+
+    async def old_link(session):
+        item = await session.get(OrderItem, 1)
+        item.supplier_price = Decimal("60.00")
+        await session.commit()
+
+    query(db_sessionmaker, old_link)
+    card = crm.get(f"/crm/orders/{oid}")
+    assert 'name="detach_cost"' in card.text
+    assert change_source(crm, oid, "1", detach_receipt="yes").status_code == 409
+    assert (
+        change_source(crm, oid, "1", detach_receipt="yes", detach_cost="manual").status_code == 200
+    )
+    assert "60.00" in purchase_cell(change_source(crm, oid, ""))
+
+
+def test_open_receipt_is_not_copied_until_sale(crm, db_sessionmaker):
+    add_product(crm)
+    assert receipt(crm, qty=2, cost=60).status_code == 200
+    oid = make_order(crm)
+    assert line(crm, oid, product_id=1, cost="").status_code == 200
+    assert choose(crm, oid, 1).status_code == 200
+    path = f"/crm/orders/{oid}/lines/1"
+    values = {"version": version(crm, oid), "line_action": "prices", "price": 105, "cost": 60}
+    updated = post(crm, path, values)
+    assert updated.status_code == 200 and "Приход №1" in purchase_cell(updated)
+    assert query(db_sessionmaker, lambda s: s.get(OrderItem, 1)).supplier_price == 0
+    assert save(crm, oid, status="shipped").status_code == 200
+    assert query(db_sessionmaker, lambda s: s.get(OrderItem, 1)).supplier_price == 60
+
+
+def test_detaching_replaced_legacy_receipt_cannot_revive_first_cost(crm, db_sessionmaker):
+    add_product(crm)
+    assert receipt(crm, qty=2, cost=60).status_code == 200
+    assert receipt(crm, qty=2, cost=75).status_code == 200
+    oid = make_order(crm)
+    assert line(crm, oid, product_id=1, cost="", price=100).status_code == 200
+    assert choose(crm, oid, 1).status_code == 200
+
+    async def old_link(session):
+        item = await session.get(OrderItem, 1)
+        item.supplier_price = Decimal("60.00")
+        await session.commit()
+
+    query(db_sessionmaker, old_link)
+    linked = choose(crm, oid, 2)
+    assert "75.00" in purchase_cell(linked)
+    assert 'name="detach_cost"' in linked.text and "60.00" in linked.text
+    assert change_source(crm, oid, "1", detach_receipt="yes").status_code == 409
+    changed = change_source(crm, oid, "1", detach_receipt="yes", detach_cost="remove")
+    assert changed.status_code == 200
+    back = change_source(crm, oid, "")
+    assert "Не указана" in purchase_cell(back) and "60.00" not in purchase_cell(back)
+    assert choose(crm, oid, 2).status_code == 200
+    assert save(crm, oid, status="done").status_code == 200
+    assert "Валовая прибыль;По всем строкам;;50.00" in crm.get("/crm/reports/export.csv").text

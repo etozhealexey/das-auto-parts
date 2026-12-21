@@ -4,8 +4,10 @@
 import asyncio
 import hashlib
 import logging
+from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from weakref import WeakValueDictionary
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,6 +30,7 @@ log = logging.getLogger(__name__)
 
 EMPTY_MARKER = "__empty__"
 REFRESH_COOLDOWN = timedelta(seconds=30)
+REFRESH_LOCK_TIMEOUT = 90.0
 
 
 def utc_timestamp(value):
@@ -74,12 +77,42 @@ def build_policy(settings: Settings) -> PricePolicy:
     return PricePolicy.from_values(settings.price_markup_percent, settings.delivery_extra_days)
 
 
+def _cache_transaction(session: AsyncSession):
+    # Если транзакцию открыл вызывающий код, он же решает, когда её завершить.
+    return nullcontext() if session.in_transaction() else session.begin()
+
+
+@asynccontextmanager
+async def _publication_lock(session: AsyncSession, key: int):
+    """Межпроцессная блокировка. Между попытками возвращаем соединение в пул."""
+    deadline = asyncio.get_running_loop().time() + REFRESH_LOCK_TIMEOUT
+    delay = 0.1
+    while True:
+        async with _cache_transaction(session):
+            if await session.scalar(select(func.pg_try_advisory_xact_lock(key))):
+                yield
+                return
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise PriceProviderError("Обновление цен заняло слишком много времени")
+        await asyncio.sleep(min(delay, remaining))
+        delay = min(delay * 2, 1.0)
+
+
 class PricingService:
-    def __init__(self, provider: PriceProvider, cache_ttl: timedelta, policy: PricePolicy):
+    def __init__(
+        self,
+        provider: PriceProvider,
+        cache_ttl: timedelta,
+        policy: PricePolicy,
+        *,
+        refresh_slots: int = 1,
+    ):
         self.provider = provider
         self.cache_ttl = cache_ttl
         self.policy = policy
-        self._refresh_locks = [asyncio.Lock() for _ in range(64)]
+        self._refresh_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+        self._pg_slots = asyncio.Semaphore(refresh_slots) if refresh_slots else None
 
     async def search_by_code(
         self, session: AsyncSession, code: str, *, force_refresh: bool = False
@@ -97,26 +130,42 @@ class PricingService:
             return []
 
         ttl = REFRESH_COOLDOWN if force_refresh else self.cache_ttl
-        cached = await self._load_cached(session, query_code, ttl)
-        if cached is not None:
-            return cached
         key = int.from_bytes(
             hashlib.sha256(f"pricing:{self.provider.name}:{query_code}".encode()).digest()[:8],
             signed=True,
         )
-        async with self._refresh_locks[key % len(self._refresh_locks)]:
-            if session.get_bind().dialect.name == "postgresql":
-                # Across processes serialize even the first search (there is no row to lock).
-                await session.execute(select(func.pg_advisory_xact_lock(key)))
-            cached = await self._load_cached(session, query_code, ttl)
+        # Ожидание того же артикула начинается до первого SQL-запроса.
+        async with self._refresh_locks.setdefault(key, asyncio.Lock()):
+            async with _cache_transaction(session):
+                cached = await self._load_cached(session, query_code, ttl)
             if cached is not None:
                 return cached
-            return await self._refresh(session, query_code)
+            if session.get_bind().dialect.name == "postgresql":
+                return await self._refresh_postgres(session, key, query_code, ttl)
+            offers = await self._fetch(query_code)
+            async with _cache_transaction(session):
+                await self._store(session, query_code, offers)
+            return offers
 
-    async def _refresh(self, session: AsyncSession, query_code: str) -> list[Offer]:
+    async def _refresh_postgres(
+        self, session: AsyncSession, key: int, query_code: str, ttl: timedelta
+    ) -> list[Offer]:
+        # Оставляем соединение для других запросов. При пуле 1+0 берём блокировку
+        # только на публикацию: другой процесс мог успеть первым за время HTTP.
+        async with self._pg_slots or nullcontext():
+            offers = await self._fetch(query_code) if self._pg_slots is None else None
+            async with _publication_lock(session, key):
+                cached = await self._load_cached(session, query_code, ttl)
+                if cached is not None:
+                    return cached
+                if offers is None:
+                    offers = await self._fetch(query_code)
+                await self._store(session, query_code, offers)
+                return offers
+
+    async def _fetch(self, query_code: str) -> list[Offer]:
         brands: list[BrandMatch] = await self.provider.search_brands(query_code)
         if not brands:
-            await self._store(session, query_code, [])
             return []
 
         results = await asyncio.gather(
@@ -132,8 +181,8 @@ class PricingService:
                 continue
             offers.extend(result)
 
-        if failures == len(brands):
-            # Ни один бренд не ответил — это сбой источника, а не пустой результат. Кэш не трогаем.
+        if failures and not offers:
+            # При сбое даже одного бренда отсутствие предложений не подтверждено.
             first_error = next(r for r in results if isinstance(r, BaseException))
             if isinstance(first_error, PriceProviderError):
                 raise first_error
@@ -141,7 +190,6 @@ class PricingService:
 
         offers = dedupe_offers(offers)
         offers.sort(key=lambda o: (o.cross_type is not None, not o.is_stock, o.price))
-        await self._store(session, query_code, offers)
         return offers
 
     async def _load_cached(self, session: AsyncSession, query_code: str, ttl: timedelta) -> list[Offer] | None:
@@ -198,7 +246,6 @@ class PricingService:
                     fetched_at=now,
                 )
             )
-        await session.commit()
 
     @staticmethod
     def _row_to_offer(row: PriceOffer) -> Offer:
@@ -236,6 +283,7 @@ def get_pricing_service() -> PricingService:
             provider=build_provider(settings),
             cache_ttl=timedelta(minutes=settings.price_cache_ttl_minutes),
             policy=build_policy(settings),
+            refresh_slots=settings.db_pool_size + settings.db_max_overflow - 1,
         )
     return _service
 

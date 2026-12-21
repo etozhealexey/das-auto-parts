@@ -1,11 +1,12 @@
 """Формы восстановления доступа к личному кабинету магазина."""
 
+import asyncio
 import logging
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import get_settings, is_single_mailbox
 from app.csrf import require_csrf
@@ -20,6 +21,7 @@ from app.templating import templates
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+RETRY_DELAYS = (2, 8)
 reset_requests = RateLimit(5, 600)
 reset_submissions = RateLimit(15, 600)
 CurrentCustomer = Annotated[Customer | None, Depends(get_current_customer)]
@@ -41,9 +43,18 @@ def unavailable(request: Request, customer: Customer | None):
     return page(request, "forgot_password", unavailable=True, customer=customer, status_code=503)
 
 
-async def deliver_link(email: str, token: str):
-    if not await send_password_reset_email(email, token):
-        logger.warning("Не удалось отправить письмо восстановления пароля")
+async def deliver_link(email: str, token: str, sessions: async_sessionmaker[AsyncSession]):
+    if await send_password_reset_email(email, token):
+        return
+    for delay in RETRY_DELAYS:
+        await asyncio.sleep(delay)
+        # Не держим соединение во время ожидания и SMTP. Повторно шлём только актуальную ссылку.
+        async with sessions() as session:
+            if not await is_reset_token_valid(session, token, email=email):
+                return
+        if await send_password_reset_email(email, token):
+            return
+    logger.warning("Не удалось отправить письмо восстановления пароля после повторных попыток")
 
 
 @router.get("/forgot-password", response_class=HTMLResponse)
@@ -68,7 +79,7 @@ async def request_link(
     if is_single_mailbox(address):
         token = await issue_reset_token(session, address)
         if token:
-            background_tasks.add_task(deliver_link, address, token)
+            background_tasks.add_task(deliver_link, address, token, async_sessionmaker(session.bind))
     return page(request, "forgot_password", customer=customer, sent=True)
 
 

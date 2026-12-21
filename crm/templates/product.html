@@ -23,7 +23,7 @@
   <section class="panel">
     <h2>Остатки</h2>
     {% for s,w in stocks %}
-      <p>{{ w.name }}: {{ s.qty }} шт. · {{ s.value|money }}</p>
+      <p>{{ w.name }}: {{ s.qty }} шт. · {{ s.value|money if s.unpriced_qty == 0 else 'Стоимость не определена' }}</p>
     {% else %}
       <p>На складе нет</p>
     {% endfor %}

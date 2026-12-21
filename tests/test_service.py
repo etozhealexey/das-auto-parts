@@ -3,6 +3,7 @@
 База данных заменена простой заглушкой сессии: кэш всегда пуст, записи накапливаются в списке.
 """
 
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -121,8 +122,15 @@ class FakeSession:
     def add(self, obj) -> None:
         self.added.append(obj)
 
-    async def commit(self) -> None:
-        self.commits += 1
+    def in_transaction(self):
+        return False
+
+    @asynccontextmanager
+    async def begin(self):
+        count = len(self.added)
+        yield
+        if len(self.added) > count:
+            self.commits += 1
 
 
 class FakeProvider:
@@ -202,7 +210,7 @@ async def test_search_by_code_applies_markup_but_caches_supplier_prices(session)
     offers = await service.search_by_code(session, "0446533471")
 
     assert len(offers) == 1
-    assert offers[0].price == 2342.99
+    assert offers[0].price == 2444.86
     assert offers[0].supplier_price == 2037.38
     assert offers[0].delivery_time == dt(1, month=11)
 
@@ -238,7 +246,7 @@ async def test_partial_brand_failure_returns_remaining_offers(session, caplog):
     service, _ = make_service({"TOYOTA": toyota, "DAIHATSU": PriceProviderError("autoeuro: сбой", code=500)})
     offers = await service.search_by_code(session, "0446533471")
     assert [o.offer_key for o in offers] == ["T1"]
-    assert offers[0].price == 115.0
+    assert offers[0].price == 120.0
     assert "Ошибка цен для DAIHATSU" in caplog.text
     assert [r.offer_key for r in session.added] == ["T1"]
 

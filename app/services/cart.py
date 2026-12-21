@@ -1,13 +1,9 @@
 """Корзина и оформление заказа."""
 
 import hashlib
-import json
-from collections import Counter
 from dataclasses import dataclass
-from datetime import UTC
 from decimal import Decimal
 from uuid import uuid4
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import false, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,116 +23,17 @@ from app.receipt_consent import (
     RECEIPT_CONSENT_TEXT,
     offers_single_receipt,
 )
-from app.services.pricing.base import PriceProviderError, normalize_code
+from app.services.checkout_review import (
+    MAX_QTY,
+    CartError,
+    CheckoutReview,
+    cart_version,
+    recheck_items,
+)
 from app.services.pricing.policy import PricePolicy
 from app.services.pricing.service import PricingService, latest_generation, utc_timestamp
 from app.services.supplier_orders import DISABLED_MESSAGE
-
-MAX_QTY = 999
-
-
-class CartError(Exception):
-    pass
-
-
-class CheckoutReview(CartError):
-    def __init__(self, messages: list[str], *, unavailable: bool = False, alternatives=None):
-        super().__init__("Проверьте изменения перед оформлением")
-        self.messages = messages
-        self.unavailable = unavailable
-        self.alternatives = alternatives or []
-
-
-def _delivery_day(value):
-    if value is None:
-        return None
-    # SQLite теряет tzinfo; PostgreSQL сохраняет абсолютное время.
-    return value.replace(tzinfo=value.tzinfo or UTC).astimezone(
-        ZoneInfo(get_settings().timezone)
-    ).date()
-
-
-def delivery_range(item) -> str:
-    first = _delivery_day(item.delivery_time)
-    last = _delivery_day(item.delivery_time_max)
-    dates = dict.fromkeys(day.strftime("%d.%m.%Y") for day in (first, last) if day)
-    return " – ".join(dates) or "уточняется"
-
-
-def cart_version(items: list[CartItem]) -> str:
-    rows = [
-        [i.id, i.customer_id, i.provider, i.offer_key, i.brand, i.code,
-         i.qty, str(Decimal(str(i.price)).quantize(Decimal("0.01"))), delivery_range(i)]
-        for i in sorted(items, key=lambda item: item.id)
-    ]
-    return hashlib.sha256(json.dumps(rows, ensure_ascii=False).encode()).hexdigest()
-
-
-async def recheck_items(items: list[CartItem], pricing: PricingService) -> list[str]:
-    """Только свежие предложения; не подменять исчезнувший ключ другим складом."""
-    totals = Counter()
-    for item in items:
-        totals[item.provider, item.offer_key] += item.qty
-    found = {}
-    messages = []
-    updates = []
-    alternatives = {}
-    for item in items:
-        label = f"{item.brand} {item.code}"
-        if item.provider != pricing.provider.name:
-            messages.append(f"{label}: источник предложения изменился. Выберите товар заново.")
-            alternatives[(item.brand, item.code)] = {"brand": item.brand, "code": item.code}
-            continue
-        key = (item.brand.upper(), normalize_code(item.code))
-        if key not in found:
-            try:
-                found[key] = await pricing.provider.search_items(
-                    item.brand, item.code, with_crosses=False
-                )
-            except PriceProviderError as exc:
-                raise CheckoutReview([
-                    ("Не удалось проверить цену и наличие у поставщика. "
-                     "Корзина сохранена. Повторите подтверждение позже.")
-                ], unavailable=True) from exc
-        matches = [o for o in found[key] if o.offer_key == item.offer_key
-                   and o.brand.upper() == item.brand.upper()
-                   and normalize_code(o.code) == normalize_code(item.code)]
-        if len(matches) != 1:
-            messages.append(f"{label}: предложение больше недоступно. Выберите товар заново.")
-            alternatives[(item.brand, item.code)] = {"brand": item.brand, "code": item.code}
-            continue
-        raw = matches[0]
-        if raw.currency != "RUB" or not Decimal(str(raw.price)).is_finite() or raw.price <= 0:
-            messages.append(f"{label}: поставщик не подтвердил корректную цену.")
-            alternatives[(item.brand, item.code)] = {"brand": item.brand, "code": item.code}
-            continue
-        quantity = totals[item.provider, item.offer_key]
-        available = max(0, min(raw.amount, MAX_QTY))
-        if quantity > available:
-            messages.append(f"{label}: доступно {available} шт., в корзине {quantity} шт. "
-                            "Измените количество или удалите позицию в корзине.")
-            alternatives[(item.brand, item.code)] = {"brand": item.brand, "code": item.code}
-            continue
-        if raw.packing > 1 and quantity % raw.packing:
-            messages.append(f"{label}: количество должно быть кратно {raw.packing}. "
-                            "Измените количество в корзине.")
-            alternatives[(item.brand, item.code)] = {"brand": item.brand, "code": item.code}
-            continue
-        offer = pricing.policy.apply(raw)
-        price = Decimal(str(offer.price))
-        if price != item.price:
-            messages.append(f"{label}: цена изменилась с {item.price:.2f} ₽ на {price:.2f} ₽ за шт.")
-        if delivery_range(offer) != delivery_range(item):
-            messages.append(f"{label}: новый срок поставки — {delivery_range(offer)}.")
-        updates.append((item, offer, price))
-    if alternatives:
-        raise CheckoutReview(messages, alternatives=list(alternatives.values()))
-    for item, offer, price in updates:
-        item.price = price
-        item.supplier_price = Decimal(str(offer.supplier_price))
-        item.delivery_time = utc_timestamp(offer.delivery_time)
-        item.delivery_time_max = utc_timestamp(offer.delivery_time_max)
-    return messages
+from app.services.tbank import MAX_RECEIPT_LINES
 
 
 def checkout_payment_options() -> dict[str, str]:
@@ -228,6 +125,45 @@ async def _lock_cart(session, customer, cart_token):
         await session.execute(select(func.pg_advisory_xact_lock(key)))
 
 
+class CartQuantityError(CartError):
+    """Товар принадлежит покупателю, но количество или предложение изменилось."""
+
+
+async def _cart_offer(session, provider, offer_key):
+    lookup = select(PriceOffer).where(
+        PriceOffer.provider == provider, PriceOffer.offer_key == offer_key,
+        PriceOffer.fetched_at == latest_generation(),
+    )
+    if session.get_bind().dialect.name == "postgresql":
+        # Компактный индекс вместо сканирования всего кэша. Полный ключ выше
+        # обязательно проверяется: совпадение хэша не означает совпадение предложения.
+        lookup = lookup.where(func.md5(PriceOffer.offer_key) == func.md5(offer_key))
+    row = await session.scalar(
+        lookup.order_by(PriceOffer.fetched_at.desc(), PriceOffer.id.desc()).limit(1)
+    )
+    if row is None:
+        raise CartQuantityError("Предложение устарело. Повторите поиск и добавьте товар заново")
+    return PricingService._row_to_offer(row), utc_timestamp(row.fetched_at)
+
+
+def _latest_limits(offer, fetched_at, item):
+    if item is not None and item.limits_checked_at and utc_timestamp(item.limits_checked_at) > fetched_at:
+        return offer.model_copy(update={
+            "amount": item.checked_amount, "packing": item.checked_packing,
+        })
+    return offer
+
+
+def _check_quantity(offer, qty):
+    available = min(offer.amount, MAX_QTY)
+    if qty > available:
+        raise CartQuantityError(f"Недостаточно товара. Доступно {max(0, available)} шт.")
+    if not offer.can_order:
+        raise CartQuantityError("Предложение недоступно для заказа")
+    if qty % max(1, offer.packing):
+        raise CartQuantityError(f"Количество должно быть кратно {offer.packing}.")
+
+
 async def add_to_cart(
     session: AsyncSession,
     *,
@@ -244,22 +180,7 @@ async def add_to_cart(
     if customer is None and not cart_token:
         raise CartError("Нет сессии корзины")
     await _lock_cart(session, customer, None if customer else cart_token)
-    lookup = select(PriceOffer).where(
-        PriceOffer.provider == provider, PriceOffer.offer_key == offer_key,
-        PriceOffer.fetched_at == latest_generation(),
-    )
-    if session.get_bind().dialect.name == "postgresql":
-        # Компактный индекс вместо сканирования всего кэша. Полный ключ выше
-        # обязательно проверяется: совпадение хэша не означает совпадение предложения.
-        lookup = lookup.where(func.md5(PriceOffer.offer_key) == func.md5(offer_key))
-    row = await session.scalar(
-        lookup.order_by(PriceOffer.fetched_at.desc(), PriceOffer.id.desc()).limit(1)
-    )
-    if row is None:
-        raise CartError("Предложение устарело. Повторите поиск и добавьте товар заново")
-    raw = PricingService._row_to_offer(row)
-    if not raw.can_order or qty % max(1, raw.packing):
-        raise CartError('Предложение недоступно для заказа в этом количестве')
+    raw, fetched_at = await _cart_offer(session, provider, offer_key)
     offer = policy.apply(raw)
 
     existing = await session.scalar(
@@ -267,9 +188,8 @@ async def add_to_cart(
             _owner_filter(customer, cart_token), CartItem.provider == provider, CartItem.offer_key == offer_key
         ).with_for_update().execution_options(populate_existing=True)
     )
+    _check_quantity(_latest_limits(raw, fetched_at, existing), qty + (existing.qty if existing else 0))
     if existing is not None:
-        if existing.qty + qty > min(raw.amount, MAX_QTY):
-            raise CartError('Недостаточно товара для выбранного количества')
         existing.qty += qty
         existing.price = Decimal(str(offer.price))
         existing.supplier_price = Decimal(str(offer.supplier_price))
@@ -278,8 +198,6 @@ async def add_to_cart(
         await session.commit()
         return existing
 
-    if qty > raw.amount:
-        raise CartError('Недостаточно товара для выбранного количества')
     item = CartItem(
         customer_id=customer.id if customer else None,
         cart_token=None if customer else cart_token,
@@ -316,7 +234,9 @@ async def set_qty(
     if qty <= 0:
         await session.delete(item)
     else:
-        item.qty = min(qty, MAX_QTY)
+        offer, fetched_at = await _cart_offer(session, item.provider, item.offer_key)
+        _check_quantity(_latest_limits(offer, fetched_at, item), qty)
+        item.qty = qty
     await session.commit()
 
 
@@ -364,7 +284,25 @@ async def checkout(
         raise CartError("Корзина пуста")
     if cart_version(items) != confirmed_version:
         raise CheckoutReview(['Корзина изменилась. Проверьте актуальный состав, цены и сроки.'])
-    messages = await recheck_items(items, pricing)
+    settings = get_settings()
+    if (
+        form.payment_method in ("standard", PaymentMethod.ONLINE_CARD)
+        and settings.tbank_live_enabled
+        and settings.tbank_accept_new_payments
+        and settings.tbank_receipt_mode == "tbank"
+        and len(items) > MAX_RECEIPT_LINES
+    ):
+        raise CheckoutReview([
+            (f"Для оплаты картой в заказе должно быть не больше {MAX_RECEIPT_LINES} позиций. "
+            "Разделите корзину на несколько заказов или выберите оплату наличными при получении.")
+        ])
+    try:
+        messages = await recheck_items(items, pricing)
+    except CheckoutReview as exc:
+        # При недоступности поставщика не фиксируем незавершённую перепроверку.
+        if exc.alternatives and not exc.unavailable:
+            await session.commit()
+        raise
     if messages:
         # Новые условия сохраняются, но заказ требует отдельного подтверждения.
         await session.commit()

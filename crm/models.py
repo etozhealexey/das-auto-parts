@@ -14,6 +14,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -90,6 +91,10 @@ class Stock(Base):
     product_id: Mapped[int] = mapped_column(ForeignKey("crm_products.id"), primary_key=True)
     qty: Mapped[int] = mapped_column(Integer, default=0)
     value: Mapped[Decimal] = mapped_column(Numeric(16, 2), default=0)
+    # NULL — уже списывали по смешанной средней, отделить неоценённые единицы нельзя.
+    unpriced_qty: Mapped[int | None] = mapped_column(Integer)
+    # Часть суммы, вернувшаяся с неоценёнными смешанными отгрузками, для точного сторно.
+    unpriced_value: Mapped[Decimal] = mapped_column(Numeric(16, 2), default=0, server_default="0")
 
 
 class StockDocument(Base):
@@ -119,6 +124,7 @@ class StockMovement(Base):
     qty: Mapped[int] = mapped_column(Integer)
     value: Mapped[Decimal] = mapped_column(Numeric(16, 2))
     supplier_amount: Mapped[Decimal | None] = mapped_column(Numeric(16, 2))
+    cost_known: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     __table_args__ = (CheckConstraint("qty <> 0", name="ck_crm_movement_qty"),)
 
 

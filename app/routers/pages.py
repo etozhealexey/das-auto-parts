@@ -14,7 +14,7 @@ from app.deps import get_current_customer, login_redirect
 from app.models import Customer, Estimate, NewsItem, Order, PaymentMethod, Promo, Vehicle
 from app.routers.api import refresh_limit
 from app.services.acquiring import payment_view
-from app.services.cart import delivery_range
+from app.services.checkout_review import delivery_range
 from app.services.pricelist import catalog
 from app.services.pricing import PriceProviderError, get_pricing_service
 from app.services.pricing.grouping import group_offers
@@ -71,14 +71,12 @@ async def home(
     )
 
 
-@router.get("/search", response_class=HTMLResponse)
-async def search(
+async def search_context(
     request: Request,
     q: str = Query("", max_length=100),
     mode: str = Query("article"),
     refresh: bool = Query(False),
     session: AsyncSession = Depends(get_session),
-    customer: Customer | None = Depends(get_current_customer),
 ):
     q = q.strip()
     offers: list = []
@@ -93,17 +91,23 @@ async def search(
             error = "Не удалось получить предложения. Повторите поиск позже."
     elif mode in ("vin", "model") and q:
         error = "Подбор по VIN и по марке/модели будет подключён на следующем этапе."
-    return render(
-        request,
-        "search.html",
-        active=None,
-        customer=customer,
-        q=q,
-        mode=mode,
-        result=group_offers(offers),
-        error=error,
-        provider=get_pricing_service().provider.name,
-    )
+    return {
+        "q": q,
+        "mode": mode,
+        "result": group_offers(offers),
+        "error": error,
+        "provider": get_pricing_service().provider.name,
+    }
+
+
+@router.get("/search", response_class=HTMLResponse)
+async def search(
+    request: Request,
+    # Читаем сессию клиента после поиска: её транзакция не должна ждать поставщика.
+    context: dict = Depends(search_context),
+    customer: Customer | None = Depends(get_current_customer),
+):
+    return render(request, "search.html", active=None, customer=customer, **context)
 
 
 @router.get("/orders", response_class=HTMLResponse)

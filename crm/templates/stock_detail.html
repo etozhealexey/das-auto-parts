@@ -31,7 +31,7 @@
               {{ p.code }}</td>
             <td>{{ p.name }}</td>
             <td>{{ line.qty }}</td>
-            <td>{{ line.value|money }}</td>
+            <td>{{ line.value|money if line.cost_known else 'Закупка не указана' }}</td>
           </tr>
         {% endfor %}
       </tbody>
@@ -40,7 +40,7 @@
   </div>
   {% if item.correction_of %}
     <p>
-      <a href="/crm/stock/{{ item.correction_of }}">Накладная №{{ item.correction_of }}</a> · изменение расчётов с поставщиком {{ supplier_total|money }}</p>
+      <a href="/crm/stock/{{ item.correction_of }}">Накладная №{{ item.correction_of }}</a> · изменение расчётов с поставщиком {{ supplier_total|money if supplier_total is not none else 'не определено' }}</p>
   {% endif %}
   {% if item.kind == 'receipt' %}
     <section class="panel">

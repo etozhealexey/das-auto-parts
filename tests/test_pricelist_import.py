@@ -252,6 +252,71 @@ async def test_run_import_same_etag_without_304_is_skipped(db_sessionmaker, sett
     assert len(await imports(db_sessionmaker)) == 1
 
 
+@pytest.mark.parametrize(
+    ("status", "headers"),
+    [
+        (206, {}),
+        (206, {"Content-Range": "bytes 0-499/1200"}),
+        (200, {"content-range": "bytes 0-499/1200"}),
+    ],
+)
+async def test_partial_http_csv_keeps_previous_catalog(db_sessionmaker, settings, status, headers):
+    from tests.pricelist_samples import HEADER, ROWS
+
+    server = PriceServer()
+    first = await run_import(db_sessionmaker, transport=server.transport)
+    # Обрыв на границе строки незаметен для CSV-парсера.
+    body = f"{HEADER}\n{ROWS[0]}\n".encode()
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(status, content=body, headers=headers)
+    )
+    failed = await run_import(db_sessionmaker, transport=transport)
+    assert failed.status == "failed"
+    assert "SECRET" not in failed.message and "HTTP" in failed.message
+    assert await count_items(db_sessionmaker, import_id=first.id) == ROWS_UNIQUE
+    assert await run_import(db_sessionmaker, transport=server.transport) is None
+    assert server.requests[-1].headers["If-None-Match"] == ETAG
+
+
+@pytest.mark.parametrize("kind", ["gzip", "wrong-length", "bad-length"])
+async def test_incomplete_stream_keeps_current_catalog(db_sessionmaker, settings, kind):
+    import zlib
+
+    from tests.pricelist_samples import HEADER, ROWS
+
+    first = await run_import(db_sessionmaker, transport=PriceServer().transport)
+    body = f"{HEADER}\n{ROWS[0]}\n".encode()
+    if kind == "gzip":
+        # Распаковывается до целой строки, но у потока нет признака завершения и CRC.
+        encoder = zlib.compressobj(wbits=31)
+        body = encoder.compress(body) + encoder.flush(zlib.Z_SYNC_FLUSH)
+        headers = {"Content-Encoding": "gzip"}
+    else:
+        length = str(len(body) + 1) if kind == "wrong-length" else "invalid"
+        headers = {"Content-Length": length}
+
+    class PartialStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield body
+
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, stream=PartialStream(), headers=headers)
+    )
+    failed = await run_import(db_sessionmaker, transport=transport)
+    assert failed.status == "failed"
+    assert "SECRET" not in failed.message
+    assert await count_items(db_sessionmaker, import_id=first.id) == ROWS_UNIQUE
+
+
+async def test_download_requests_identity_and_preserves_archive(db_sessionmaker, settings):
+    def handler(request):
+        assert request.headers["Accept-Encoding"] == "identity"
+        return httpx.Response(200, content=zip_bytes(), headers={"Content-Encoding": "Identity"})
+
+    result = await run_import(db_sessionmaker, transport=httpx.MockTransport(handler))
+    assert result.status == "done" and result.rows_imported == ROWS_UNIQUE
+
+
 async def test_run_import_http_error_is_failed_record(db_sessionmaker, settings, caplog):
     server = PriceServer()
     await run_import(db_sessionmaker, transport=server.transport)

@@ -144,6 +144,55 @@ async def concurrent_add_and_search(factory):
             assert [line.qty for line in lines] == [1]
 
 
+async def check_search_pool(factory):
+    """Пул 2+13: 14 разных медленных поисков, новый артикул и конкурент другого процесса."""
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    class Provider:
+        name = "slow"
+
+        async def search_brands(self, code):
+            calls.append(code)
+            if len(calls) == 14:
+                started.set()
+            await release.wait()
+            return [BrandMatch(brand="TEST", code=code)]
+
+        async def search_items(self, brand, code, with_crosses=True):
+            return [Offer(brand=brand, code=code, price=100, amount=1, offer_key=code)]
+
+    async def search(worker, code):
+        async with factory() as session:
+            offers = await worker.search_by_code(session, code)
+            return [offer.offer_key for offer in offers]
+
+    worker = PricingService(Provider(), timedelta(minutes=30), PricePolicy(), refresh_slots=14)
+    rival = PricingService(Provider(), timedelta(minutes=30), PricePolicy(), refresh_slots=14)
+    codes = [f"SLOW{i}" for i in range(15)]
+    jobs = [asyncio.create_task(search(worker, code)) for code in codes[:14]]
+    try:
+        await asyncio.wait_for(started.wait(), timeout=10)
+        jobs.extend(
+            (
+                asyncio.create_task(search(worker, codes[14])),
+                asyncio.create_task(search(rival, codes[0])),
+            )
+        )
+        await asyncio.sleep(0.25)
+        async with asyncio.timeout(2), factory() as health:
+            assert await health.scalar(text("select 1")) == 1
+        assert len(calls) == 14
+    finally:
+        release.set()
+        results = await asyncio.gather(*jobs)
+    assert results == [[code] for code in [*codes, codes[0]]]
+    assert sorted(calls) == sorted(codes)
+    async with factory() as session:
+        count = select(func.count(PriceOffer.id)).where(PriceOffer.provider == "slow")
+        assert await session.scalar(count) == len(codes)
+
+
 async def concurrent_dispatch(factory, order_id):
     class Provider:
         name = "demo"
@@ -192,7 +241,10 @@ async def main():
         async with admin.begin() as connection:
             await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
         test_engine = create_async_engine(
-            url, connect_args={"server_settings": {"search_path": schema}}
+            url,
+            pool_size=2,
+            max_overflow=13,
+            connect_args={"server_settings": {"search_path": schema}},
         )
         async with test_engine.begin() as connection:
             await connection.run_sync(check_legacy_cart_migration)
@@ -210,7 +262,7 @@ async def main():
                         brand="TOYOTA",
                         code="TEST",
                         supplier_price=100,
-                        price=115,
+                        price=120,
                         qty=2,
                     )
                 )
@@ -245,16 +297,17 @@ async def main():
         with patch.object(get_settings(), "supplier_orders_enabled", True):
             results = await asyncio.gather(place(1), place(1))
             assert sum(result is not None for result in results) == 1, (
-                "Duplicate checkout created two orders"
+                "Expected exactly one successful checkout for two concurrent requests"
             )
             results = await asyncio.gather(place(2), place(3))
         assert all(result is not None for result in results)
         async with factory() as session:
             orders = (await session.scalars(select(Order))).all()
             assert len(orders) == 3 and len({order.number for order in orders}) == 3
-            assert all(order.total == Decimal("230.00") for order in orders)
+            assert all(order.total == Decimal("240.00") for order in orders)
             assert await session.scalar(select(func.count(CartItem.id))) == 0
         await concurrent_add_and_search(factory)
+        await check_search_pool(factory)
         await concurrent_dispatch(factory, orders[0].id)
         print(
             "PostgreSQL: owner/guest atomic add, cache publication, supplier dispatch verified; duplicate checkout serialized; concurrent customers have unique order numbers; prices verified."

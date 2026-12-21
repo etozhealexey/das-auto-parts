@@ -35,6 +35,7 @@
     <article>
       <span>Закупки с учётом исправлений</span>
       <strong>{{ purchases|money }}</strong>
+      {% if partial_purchases %}<small>В сумму вошли только закупки с известной ценой.</small>{% endif %}
     </article>
   </div>
   <section class="panel">
@@ -72,7 +73,7 @@
       {% for name,qty,value in stocks %}
         <p class="spread">
           <span>{{ name }} · {{ qty }} шт.</span>
-          <b>{{ value|money }}</b></p>
+          <b>{{ value|money if value is not none else 'Стоимость не определена' }}</b></p>
       {% endfor %}
     </section>
   </div>
@@ -140,8 +141,12 @@
           <tr>
             <td>
               <a href="/crm/customers/{{ c.id }}">{{ c.name }}</a></td>
-            <td>{{ (b if b>0 else 0)|money }}</td>
-            <td>{{ (-b if b<0 else 0)|money }}</td>
+            {% if b is none %}
+              <td colspan="2">Долг поставщику не определён. Указаны не все закупочные цены.</td>
+            {% else %}
+              <td>{{ (b if b>0 else 0)|money }}</td>
+              <td>{{ (-b if b<0 else 0)|money }}</td>
+            {% endif %}
           </tr>
         {% else %}
           <tr>

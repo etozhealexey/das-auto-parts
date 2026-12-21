@@ -6,15 +6,17 @@ from sqlalchemy import case, func, select, update
 
 from app.models import Customer, LivePaymentAttempt, Order, Payment, PaymentMethod, ReturnRequest
 from app.services.settlements import customer_totals
+from app.services.tbank_status import DECLINED
 from crm.models import CashAccount, CashEntry, OrderMeta
 
 # Касса «Банк» создана штатной миграцией CRM.
 BANK_ACCOUNT_ID = 3
 LIVE_PAYABLE = {"new", "confirmed", "shipped", "done"}
-DECLINED = {"REJECTED", "CANCELED", "ATTEMPTS_EXPIRED", "DEADLINE_EXPIRED", "AUTH_FAIL"}
 REFUNDED = {"PARTIAL_REFUNDED", "REFUNDED"}
 REVERSED = {"REVERSED", "PARTIAL_REVERSED"}
 RECONCILE = "Сумма к оплате требует сверки с менеджером"
+# Локальная отметка сверки. Не является ответом банка и не разрешает повтор Init.
+LOCAL_RELEASED = "LOCAL_RELEASED"
 
 
 def pending_attempts():
@@ -23,6 +25,8 @@ def pending_attempts():
         a.init_not_created.is_(False),
         a.booked_payment_id.is_(None),
         a.status.is_(None) | a.status.notin_(DECLINED | REFUNDED | REVERSED),
+        # Если банк позднее нашёл платёж, вновь резервируем сумму до его завершения.
+        a.status.is_distinct_from(LOCAL_RELEASED) | a.payment_id.is_not(None),
     )
 
 
