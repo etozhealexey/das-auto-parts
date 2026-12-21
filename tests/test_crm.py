@@ -313,6 +313,139 @@ def test_warehouse_receipt_shipping_and_no_oversell(crm, db_sessionmaker):
     assert line(crm, oid).status_code == 409
 
 
+@pytest.mark.parametrize("catalog", [True, False])
+def test_quick_order_form_selects_single_stock_and_issues_once(crm, db_sessionmaker, catalog):
+    product = {"code": "TEST-1", "brand": "TEST", "name": "Фильтр", "price": "120", "cost": "0"}
+    assert post(crm, "/crm/products", product).status_code == 200
+    assert receipt(crm, qty=4, cost="45").status_code == 200
+    oid = make_order(crm)
+    html = crm.get(f"/crm/orders/{oid}").text.split("<h2>Быстрый товар</h2>")[1]
+    path, fields = rendered_line_form(html)
+    source = re.search(r'<select name="warehouse_id"[^>]*>\s*<option value="([^"]*)"', html)
+    assert source
+    if catalog:
+        product = crm.get("/crm/products/search?q=TEST-1").json()[0]
+        product["product_id"] = product.pop("id")
+    else:
+        product["code"] = "test1"
+    result = crm.post(path, data={**fields, **product, "warehouse_id": source[1], "qty": "2"})
+    assert result.status_code == 200
+    assert save(crm, oid, status="confirmed").status_code == 200
+    assert query(db_sessionmaker, lambda s: s.get(Stock, (1, 1))).qty == 4
+    assert save(crm, oid, status="done").status_code == 200
+    assert save(crm, oid, status="done").status_code == 200
+    assert query(db_sessionmaker, lambda s: s.get(Stock, (1, 1))).qty == 2
+
+
+def test_auto_source_needs_one_sufficient_stock_or_explicit_choice(crm, db_sessionmaker):
+    oid = make_order(crm)
+    result = line(crm, oid, warehouse_id="auto")
+    assert result.status_code == 409 and "Под заказ" in result.text
+    assert query(db_sessionmaker, lambda s: s.scalar(select(func.count(Product.id)))) == 0
+    assert line(crm, oid, warehouse_id="").status_code == 200
+    assert receipt(crm, qty=3).status_code == 200
+    assert line(crm, oid, warehouse_id="auto", qty=4).status_code == 409
+    assert line(crm, oid, warehouse_id="auto", qty=2).status_code == 200
+    assert line(crm, oid, warehouse_id="auto", qty=2).status_code == 409
+    assert post(crm, "/crm/warehouses", {"name": "Резервный склад"}).status_code == 200
+    second = {
+        "kind": "receipt",
+        "warehouse_id": "2",
+        "party_id": "1",
+        "reference": "Накладная-2",
+        "product_id": "1",
+        "qty": "4",
+        "cost": "35",
+    }
+    assert post(crm, "/crm/stock", second).status_code == 200
+    result = line(crm, oid, product_id=1, warehouse_id="auto")
+    assert result.status_code == 409 and "Под заказ" in result.text
+    assert line(crm, oid, product_id=1, warehouse_id="2").status_code == 200
+    assert line(crm, oid, product_id=1, warehouse_id="").status_code == 200
+    assert line(crm, oid, product_id=1).status_code == 200
+    closed = save(crm, oid, status="done")
+    assert closed.status_code == 200 and "Резервный склад" in closed.text
+    assert query(db_sessionmaker, lambda s: s.get(Stock, (1, 1))).qty == 1
+    assert query(db_sessionmaker, lambda s: s.get(Stock, (2, 1))).qty == 2
+
+
+def test_save_form_shows_stock_coverage_for_open_manual_orders(crm, db_sessionmaker):
+    oid = make_order(crm)
+    # Старая строка добавлена без поля склада. Поступление само по себе её не меняет.
+    old = line(crm, oid)
+    assert "спишем со склада 0 из 1" in old.text.split("Сохранить заказ")[0]
+    assert receipt(crm, qty=4).status_code == 200
+    mixed = line(crm, oid, product_id=1, warehouse_id="auto")
+    top = mixed.text.split("Сохранить заказ")[0]
+    assert "спишем со склада 1 из 2" in top and "«Источник»" in top
+    path, fields = rendered_line_form(mixed.text)
+    closed = crm.post(path, data={**fields, "status": "done"})
+    assert closed.status_code == 200 and "спишем со склада" not in closed.text
+    assert query(db_sessionmaker, lambda s: s.get(Stock, (1, 1))).qty == 2
+
+
+@pytest.mark.parametrize("first_status", ["shipped", "done"])
+def test_correct_order_line_source_before_shipment(crm, db_sessionmaker, first_status):
+    oid = make_order(crm)
+    assert line(crm, oid, warehouse_id="", cost="17").status_code == 200
+    assert receipt(crm, qty=5, cost="43").status_code == 200
+    card = crm.get(f"/crm/orders/{oid}?dialog=1").text
+    row = next(r for r in re.findall(r"<tr>(.*?)</tr>", card, re.DOTALL) if "TEST-1" in r)
+    source = re.findall(r"<td>(.*?)</td>", row, re.DOTALL)[1]
+    path, fields = rendered_line_form(source)
+    assert fields["line_action"] == "source"
+    assert 'name="warehouse_id"' in source and "Основной склад" in source
+    update = {**fields, "warehouse_id": "1"}
+    result = crm.post(path, data=update)
+    assert result.status_code == 200 and "Итого: 200.02" in result.text
+    assert "17.00" in result.text and "спишем со склада" not in result.text
+    assert crm.post(path, data=update).status_code == 200
+    assert post(crm, path, {**update, "request_key": secrets.token_hex(16)}).status_code == 409
+
+    async def stock(s):
+        result = await s.get(Stock, (1, 1))
+        issues = await s.scalar(
+            select(func.count(StockDocument.id)).where(StockDocument.kind == "issue")
+        )
+        return result.qty, result.value, issues
+
+    assert query(db_sessionmaker, stock) == (5, 215, 0)
+    assert save(crm, oid, status=first_status).status_code == 200
+    closed = save(crm, oid, status="done")
+    assert closed.status_code == 200 and "Основной склад" in closed.text
+    assert "43.00" in closed.text and "Изменить источник" not in closed.text
+    assert query(db_sessionmaker, stock) == (3, 129, 1)
+    revert = {"line_action": "source", "warehouse_id": "", "version": version(crm, oid)}
+    assert post(crm, path, revert).status_code == 409
+
+
+def test_line_source_is_explicit_and_checks_stock_at_handover(crm, db_sessionmaker):
+    oid = make_order(crm)
+    assert line(crm, oid, warehouse_id="1").status_code == 200
+    assert receipt(crm, qty=3).status_code == 200
+    assert line(crm, oid, product_id=1, warehouse_id="").status_code == 200
+    path = f"/crm/orders/{oid}/lines/2"
+    source = {"line_action": "source", "version": version(crm, oid)}
+    assert post(crm, path, source).status_code == 422
+    assert post(crm, path, {**source, "warehouse_id": "999"}).status_code == 422
+    assert post(crm, path, {**source, "warehouse_id": "1"}).status_code == 200
+    assert save(crm, oid, status="done").status_code == 409
+
+    async def state(s):
+        order = await s.get(Order, oid)
+        return (
+            order.status,
+            (await s.get(Stock, (1, 1))).qty,
+            await s.scalar(select(func.count(StockMovement.id))),
+        )
+
+    assert query(db_sessionmaker, state) == ("draft", 3, 1)
+    revert = {"line_action": "source", "warehouse_id": "", "version": version(crm, oid)}
+    assert post(crm, path, revert).status_code == 200
+    assert save(crm, oid, status="done").status_code == 200
+    assert query(db_sessionmaker, state) == ("done", 1, 2)
+
+
 def test_receipt_replay_and_adjustment_preserve_history(crm, db_sessionmaker):
     oid = make_order(crm)
     line(crm, oid)

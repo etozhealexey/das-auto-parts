@@ -239,7 +239,7 @@ async def detail(
             for i in order.items
             if purchase_costs.can_link_receipt(order, meta, i, line_meta.get(i.id), lock_reason)
         },
-        warehouses=warehouses,
+        warehouses={w.id: w.name for w in warehouses},
         accounts=accounts,
         documents=documents,
         booked_bank_receipts=(

@@ -1,5 +1,12 @@
 {% extends 'dialog_base.html' if request.query_params.get('dialog') else 'base.html' %}
 {% from 'macros.html' import hidden,picker,pay with context %}
+{% macro source_options(current, auto=False) %}
+  {% if auto %}<option value="auto" selected>Определить по остатку</option>{% endif %}
+  <option value="" {% if not auto and not current %}selected{% endif %}>Под заказ · без списания</option>
+  {% for warehouse_id, name in warehouses.items() %}
+    <option value="{{ warehouse_id }}" {% if current == warehouse_id %}selected{% endif %}>{{ name }}</option>
+  {% endfor %}
+{% endmacro %}
 {% block content %}
   <div class="page-head">
     <div>
@@ -63,6 +70,12 @@
     {% endif %}
     <label class="wide">Комментарий<textarea name="comment" maxlength="2000">{{ order.comment or '' }}</textarea>
     </label>
+    {% if not line_lock_reason %}
+      {% set stock_count = line_meta.values()|selectattr('warehouse_id')|list|length %}
+      {% if stock_count < order.items|length %}
+        <p class="wide">При отгрузке или выполнении заказа спишем со склада {{ stock_count }} из {{ order.items|length }}. Чтобы списать остальные позиции, выберите для них склад в колонке «Источник».</p>
+      {% endif %}
+    {% endif %}
     <div class="wide buttons">
       <button>Сохранить заказ</button>
       <a class="button light" href="#payment">Принять оплату</a>
@@ -87,7 +100,7 @@
         <thead>
           <tr>
             <th>Бренд / артикул / название</th>
-            <th>Поставщик</th>
+            <th>{{ 'Источник' if meta and meta.manual else 'Поставщик' }}</th>
             <th>Закупка</th>
             <th>Цена</th>
             <th>Кол-во</th>
@@ -115,9 +128,36 @@
                   {% endif %}
                 {% endif %}
               </td>
-              <td>{{ i.supplier or '—' }}</td>
+              {% set line = line_meta.get(i.id) %}
+              {% set receipt = linked_receipts.get(i.id) %}
               <td>
-                {% set receipt = linked_receipts.get(i.id) %}
+                {% if line and line.warehouse_id %}
+                  {{ warehouses[line.warehouse_id] }}
+                {% else %}
+                  {{ i.supplier or '—' }}
+                  {% if line %}<br><small>Без списания со склада</small>{% endif %}
+                {% endif %}
+                {% if not line_lock_reason and line and not line.issued %}
+                  <details>
+                    <summary>Изменить источник</summary>
+                    <form method="post" action="/crm/orders/{{ order.id }}/lines/{{ i.id }}">
+                      {{ hidden() }}
+                      <input type="hidden" name="version" value="{{ meta.version }}">
+                      <input type="hidden" name="line_action" value="source">
+                      <label>Откуда товар<select name="warehouse_id">
+                          {{ source_options(line.warehouse_id) }}
+                        </select>
+                      </label>
+                      {% if receipt %}
+                        <label><input type="checkbox" name="detach_receipt" value="yes"> При выборе склада снять привязку к приходу №{{ receipt.id }}</label>
+                      {% endif %}
+                      <p class="muted">При отгрузке со склада закупка пересчитается по средней стоимости.</p>
+                      <button type="submit" class="light">Сохранить источник</button>
+                    </form>
+                  </details>
+                {% endif %}
+              </td>
+              <td>
                 {% if not i.supplier_price and not receipt and i.id in receipt_selectable %}
                   Не указана
                 {% else %}
@@ -197,15 +237,13 @@
         <label>Закупочная цена, ₽<input name="cost" type="number" min="0" step="0.01" value="0">
         </label>
         <label>Откуда товар<select name="warehouse_id">
-            <option value="">Под заказ</option>
-            {% for w in warehouses %}
-              <option value="{{ w.id }}">{{ w.name }}</option>
-            {% endfor %}
+            {{ source_options(none, auto=True) }}
           </select>
         </label>
         <div class="wide">
           <button>Добавить товар</button>
-          <p class="muted">Новый товар сохранится в справочнике. Для позиции «Под заказ» с пустой закупкой выберите приход в добавленной строке. Товар со склада спишется при отгрузке или выполнении заказа.</p>
+          <p class="muted">CRM выберет склад, если товар есть только на одном складе и его хватает на весь заказ. Товар спишется при отгрузке или выполнении заказа. Для продажи без списания выберите «Под заказ».</p>
+          <p class="muted">Новый товар сохранится в справочнике. Для позиции «Под заказ» с пустой закупкой можно выбрать приход в добавленной строке.</p>
         </div>
       </form>
     </section>

@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
 
 from app.models import Customer, LivePaymentAttempt, Order, OrderItem, ReturnRequest
@@ -12,7 +12,7 @@ from app.services import tbank_accounting
 from crm.common import STATUS, audit, check_version, integer, money, rounded, text, timestamp
 from crm.finance import guard_charge_reduction
 from crm.inventory import document, move_stock
-from crm.models import OrderLineMeta, OrderMeta, Product
+from crm.models import OrderLineMeta, OrderMeta, Product, Stock, Warehouse
 from crm.purchase_costs import validate_sale_receipts
 
 
@@ -248,6 +248,48 @@ async def save_order(session, user, order, meta, data):
     )
 
 
+async def selected_warehouse(session, value):
+    if value == "":
+        return None  # Явный выбор «Под заказ».
+    warehouse_id = integer(value)
+    if not await session.get(Warehouse, warehouse_id):
+        raise HTTPException(422, "Склад не найден")
+    return warehouse_id
+
+
+async def warehouse_by_stock(session, order_id, product_id, qty):
+    # Это только выбор источника. Наличие повторно проверяется под блокировкой при выдаче.
+    stocks = (
+        await session.execute(
+            select(Stock.warehouse_id, Stock.qty)
+            .where(Stock.product_id == product_id, Stock.qty > 0)
+            .limit(2)
+        )
+    ).all()
+    prompt = "Выберите склад вручную или укажите «Под заказ»."
+    if not stocks:
+        raise HTTPException(409, f"Товара нет на складе. {prompt}")
+    if len(stocks) > 1:
+        raise HTTPException(409, f"Товар есть на нескольких складах. {prompt}")
+    warehouse_id, available = stocks[0]
+    already_added = await session.scalar(
+        select(func.sum(OrderItem.qty))
+        .join(OrderLineMeta, OrderLineMeta.item_id == OrderItem.id)
+        .where(
+            OrderItem.order_id == order_id,
+            OrderLineMeta.product_id == product_id,
+            OrderLineMeta.warehouse_id == warehouse_id,
+        )
+    )
+    if qty + (already_added or 0) > available:
+        raise HTTPException(409, f"Остатка {available} шт. не хватает на весь заказ. {prompt}")
+    return warehouse_id
+
+
+def source_label(warehouse_id):
+    return "Свой склад" if warehouse_id else "Под заказ"
+
+
 async def add_line(session, user, order, meta, data):
     version(meta, data)
     await editable(session, order, meta)
@@ -255,12 +297,11 @@ async def add_line(session, user, order, meta, data):
     qty = integer(data.get("qty"), 1, 100000)
     price = money(data.get("price", product.price))
     cost = money(data.get("cost", product.cost) or 0)
-    warehouse = integer(data["warehouse_id"]) if data.get("warehouse_id") else None
-    if warehouse:
-        from crm.models import Warehouse
-
-        if not await session.get(Warehouse, warehouse):
-            raise HTTPException(422, "Склад не найден")
+    source = data.get("warehouse_id", "")  # Формы прежних версий могли не передавать поле.
+    if source == "auto":
+        warehouse = await warehouse_by_stock(session, order.id, product.id, qty)
+    else:
+        warehouse = await selected_warehouse(session, source)
     item = OrderItem(
         order_id=order.id,
         provider="crm",
@@ -270,7 +311,7 @@ async def add_line(session, user, order, meta, data):
         supplier_price=cost,
         price=price,
         qty=qty,
-        supplier="Свой склад" if warehouse else "Под заказ",
+        supplier=source_label(warehouse),
     )
     session.add(item)
     await session.flush()
@@ -283,7 +324,24 @@ async def add_line(session, user, order, meta, data):
     await session.flush()
     await recalculate(session, order, meta)
     meta.version += 1
-    audit(session, user, "order.line.add", order.id, item_id=item.id, qty=qty)
+    audit(
+        session, user, "order.line.add", order.id, item_id=item.id, qty=qty, warehouse_id=warehouse
+    )
+
+
+async def change_source(session, item, line, data):
+    if line.issued:
+        raise HTTPException(409, "Товар уже списан со склада")
+    warehouse_id = await selected_warehouse(session, data.get("warehouse_id"))
+    details = {"old_warehouse_id": line.warehouse_id, "warehouse_id": warehouse_id}
+    if warehouse_id and line.cost_receipt_movement_id:
+        if data.get("detach_receipt") != "yes":
+            raise HTTPException(409, "Подтвердите снятие привязки к приходу")
+        details["detached_receipt_movement_id"] = line.cost_receipt_movement_id
+        line.cost_receipt_movement_id = None
+    line.warehouse_id = warehouse_id
+    item.supplier = source_label(warehouse_id)
+    return details
 
 
 async def edit_line(session, user, order, meta, item_id, data):
@@ -294,7 +352,10 @@ async def edit_line(session, user, order, meta, item_id, data):
         raise HTTPException(404, "Позиция не найдена")
     line = await session.get(OrderLineMeta, item.id)
     action = data.get("line_action", data.get("action", "save"))
-    if action == "delete":
+    details = {}
+    if action == "source":
+        details = await change_source(session, item, line, data)
+    elif action == "delete":
         require_items(order.status, len(order.items) - 1)
         await session.delete(line)
         order.items.remove(item)
@@ -319,4 +380,5 @@ async def edit_line(session, user, order, meta, item_id, data):
         order.id,
         item_id=item_id,
         action_name=action,
+        **details,
     )

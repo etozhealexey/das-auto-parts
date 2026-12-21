@@ -225,3 +225,26 @@ def test_clearing_catalog_cost_allows_explicit_receipt_selection(crm):
     cleared = line(crm, new_order, product_id="1", cost="")
     assert cleared.status_code == 200 and "100.00" not in purchase_cell(cleared)
     assert choose(crm, new_order, 1, item_id=2).status_code == 200
+
+
+def test_stock_source_requires_explicit_detach_of_linked_cost(crm, db_sessionmaker):
+    add_product(crm)
+    assert receipt(crm, qty=2, cost="60").status_code == 200
+    assert receipt(crm, qty=2, cost="80").status_code == 200
+    oid = make_order(crm)
+    assert line(crm, oid, product_id="1", cost="0", warehouse_id="").status_code == 200
+    assert choose(crm, oid, 1).status_code == 200
+    path = f"/crm/orders/{oid}/lines/1"
+    change = {"line_action": "source", "version": version(crm, oid), "warehouse_id": "1"}
+    assert post(crm, path, change).status_code == 409
+    card = crm.get(f"/crm/orders/{oid}")
+    assert "Приход №1" in purchase_cell(card) and "60.00" in purchase_cell(card)
+    assert 'name="detach_receipt"' in card.text
+    changed = post(crm, path, {**change, "detach_receipt": "yes"})
+    assert changed.status_code == 200 and "Приход №1" not in purchase_cell(changed)
+    assert "60.00" in purchase_cell(changed)
+    assert choose(crm, oid, 1).status_code == 409
+    closed = save(crm, oid, status="done")
+    assert closed.status_code == 200 and "70.00" in purchase_cell(closed)
+    assert query(db_sessionmaker, lambda s: s.get(Stock, (1, 1))).qty == 2
+    assert "Накладная-1" in crm.get("/crm/stock/1").text
