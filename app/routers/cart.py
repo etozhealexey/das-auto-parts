@@ -30,7 +30,10 @@ def render(request: Request, template: str, status_code: int = 200, **context):
         if cart_service.checkout_offers_single_receipt():
             context["receipt_consent_version"] = CHECKOUT_RECEIPT_VERSION
             context["receipt_consent_text"] = RECEIPT_CONSENT_TEXT
-    return templates.TemplateResponse(request, template, context, status_code=status_code)
+    response = templates.TemplateResponse(request, template, context, status_code=status_code)
+    if template == "checkout.html":
+        response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 class AddToCartIn(BaseModel):
@@ -194,34 +197,87 @@ async def checkout_form(
     )
 
 
-@router.post("/checkout", dependencies=[Depends(require_csrf)], response_class=HTMLResponse)
-async def checkout_submit(
+async def _checkout_fields(
     request: Request,
-    background: BackgroundTasks,
-    cart_version: str = Form(""),
     delivery_method: str = Form("delivery"),
     contact_name: str = Form(""),
     phone: str = Form(""),
     address: str = Form(""),
     comment: str = Form(""),
     payment_method: str = Form("standard"),
-    session: AsyncSession = Depends(get_session),
-    customer: Customer | None = Depends(get_current_customer),
-):
-    if customer is None:
-        return login_redirect(request)
+) -> CheckoutForm:
     submitted = await request.form()
     methods = submitted.getlist("payment_method")
     # Form подставляет значение по умолчанию для пустой строки и выбирает последний из дублей.
     if methods and methods != [payment_method]:
         payment_method = ""
-    form = CheckoutForm(
+    return CheckoutForm(
         delivery_method=delivery_method, contact_name=contact_name, phone=phone, address=address,
         comment=comment, payment_method=payment_method,
         accepted_receipt_terms=(
             submitted.getlist("receipt_consent_version") == [CHECKOUT_RECEIPT_VERSION]
         ),
     )
+
+
+async def _checkout_review(request, session, customer, form, error=None):
+    if error:
+        await session.rollback()
+        await session.refresh(customer)
+    items = await cart_service.get_cart_items(session, customer, None)
+    if not items:
+        return RedirectResponse("/cart", status_code=303)
+    return render(
+        request, "checkout.html", active=None, customer=customer, items=items,
+        total=cart_service.cart_total(items), values=form.__dict__, errors={},
+        checkout_messages=error.messages if error else ["Предложение заменено. Проверьте сумму и срок поставки."],
+        checkout_alternatives=error.alternatives if error else {},
+        status_code=(503 if error.unavailable else 409) if error else 200,
+    )
+
+
+@router.post("/checkout/replace", dependencies=[Depends(require_csrf)], response_class=HTMLResponse)
+async def checkout_replace(
+    request: Request,
+    form: CheckoutForm = Depends(_checkout_fields),
+    session: AsyncSession = Depends(get_session),
+    customer: Customer | None = Depends(get_current_customer),
+):
+    if customer is None:
+        return RedirectResponse("/login?next=%2Fcheckout", status_code=303)
+    submitted = await request.form()
+    versions = submitted.getlist("cart_version")
+    choices = submitted.getlist("replacement")
+    try:
+        if len(versions) != 1 or len(choices) != 1 or not isinstance(choices[0], str):
+            raise CheckoutReview(["Выберите одно предложение для замены."])
+        await cart_service.replace_checkout_offer(
+            session, customer, get_pricing_service(), confirmed_version=versions[0],
+            replacement=choices[0],
+        )
+    except CheckoutReview as exc:
+        return await _checkout_review(request, session, customer, form, exc)
+    except CartError:
+        return RedirectResponse("/cart", status_code=303)
+    return await _checkout_review(request, session, customer, form)
+
+
+@router.post("/checkout", dependencies=[Depends(require_csrf)], response_class=HTMLResponse)
+async def checkout_submit(
+    request: Request,
+    background: BackgroundTasks,
+    cart_version: str = Form(""),
+    form: CheckoutForm = Depends(_checkout_fields),
+    session: AsyncSession = Depends(get_session),
+    customer: Customer | None = Depends(get_current_customer),
+):
+    if customer is None:
+        return login_redirect(request)
+    if "replacement" in await request.form():
+        # Нажатие «Заменить» не подтверждает заказ даже без поддержки formaction.
+        return await _checkout_review(
+            request, session, customer, form, CheckoutReview(["Повторите выбор предложения."])
+        )
     errors = form.validate()
     items = await cart_service.get_cart_items(session, customer, None)
     if not items:
@@ -234,15 +290,7 @@ async def checkout_submit(
     try:
         order = await cart_service.checkout(session, customer, form, get_pricing_service(), confirmed_version=cart_version)
     except CheckoutReview as exc:
-        await session.rollback()
-        await session.refresh(customer)
-        items = await cart_service.get_cart_items(session, customer, None)
-        return render(
-            request, "checkout.html", active=None, customer=customer, items=items,
-            total=cart_service.cart_total(items), values=form.__dict__, errors={},
-            checkout_messages=exc.messages, checkout_alternatives=exc.alternatives,
-            status_code=503 if exc.unavailable else 409,
-        )
+        return await _checkout_review(request, session, customer, form, exc)
     except CartError:
         return RedirectResponse("/cart", status_code=303)
     if order.tbank_demo:

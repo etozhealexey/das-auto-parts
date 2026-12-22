@@ -9,18 +9,15 @@
     <h3 class="form-title">Заказ пока не оформлен</h3>
     <ul>{% for message in checkout_messages %}<li>{{ message }}</li>{% endfor %}</ul>
     {% if checkout_alternatives %}
-    <div class="form-actions checkout-alternatives">
-      {% for item in checkout_alternatives %}
-      <a class="btn ghost small" href="/search?q={{ item.code|urlencode }}&amp;mode=article&amp;refresh=1">К предложениям: {{ item.brand }} {{ item.code }}</a>
-      {% endfor %}
-    </div>
+    <p>Проверьте варианты замены в составе заказа. Количество и заполненные поля сохранятся.
+      Изменить количество или удалить позицию можно в <a href="/cart">корзине</a>.</p>
+    {% else %}
+    <p>Проверьте состав и сумму. Если условия подходят, подтвердите заказ ещё раз.</p>
     {% endif %}
-    <p>Проверьте состав и сумму. Если условия подходят, подтвердите заказ ещё раз.
-      Для изменения количества или выбора другого предложения вернитесь в <a href="/cart">корзину</a>.</p>
   </div>
   {% endif %}
   <div class="cart-layout">
-    <form method="post" action="/checkout" class="panel form">
+    <form method="post" action="/checkout" class="panel form" id="checkout-form">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <h3 class="form-title">Доставка по адресу</h3>
       <input type="hidden" name="cart_version" value="{{ cart_version }}">
@@ -59,6 +56,19 @@
       <h3 class="form-title" style="margin-top:0;">Состав заказа</h3>
       {% for i in items %}
       <div class="summary-row"><span>{{ i.brand }} {{ i.code }} × {{ i.qty }}<br><small>Срок: {{ delivery_range(i) }}</small></span><b>{{ "%.2f"|format(i.total) }} ₽</b></div>
+      {% if checkout_alternatives and i.id in checkout_alternatives %}
+      <div class="checkout-alternatives">
+        {% for option in checkout_alternatives[i.id] %}
+        <div class="form-actions">
+          <span>{{ "%.2f"|format(option.price) }} ₽ за шт.<br><small>Срок: {{ option.delivery }}</small></span>
+          <button type="submit" class="btn small" form="checkout-form" formaction="/checkout/replace"
+                  name="replacement" value="{{ option.token }}" formnovalidate>Заменить {{ i.qty }} шт.</button>
+        </div>
+        {% else %}
+        <a class="btn ghost small" href="/search?q={{ i.code|urlencode }}&amp;mode=article&amp;refresh=1">К предложениям: {{ i.brand }} {{ i.code }}</a>
+        {% endfor %}
+      </div>
+      {% endif %}
       {% endfor %}
       <div class="summary-row total"><span>Итого</span><b>{{ "%.2f"|format(total) }} ₽</b></div>
       <p class="muted" style="margin-bottom:0;">Плательщик: {{ customer.name }}{% if customer.inn %}, ИНН {{ customer.inn }}{% endif %}</p>

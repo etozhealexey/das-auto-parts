@@ -204,13 +204,20 @@ class PricingService:
             return None
         return dedupe_offers([self._row_to_offer(r) for r in rows if r.offer_key != EMPTY_MARKER])
 
-    async def _store(self, session: AsyncSession, query_code: str, offers: list[Offer]) -> None:
+    async def _store(
+        self,
+        session: AsyncSession,
+        query_code: str,
+        offers: list[Offer],
+        *,
+        fetched_at: datetime | None = None,
+    ) -> None:
         await session.execute(
             delete(PriceOffer).where(
                 PriceOffer.provider == self.provider.name, PriceOffer.query_code == query_code
             )
         )
-        now = datetime.now(UTC)
+        now = fetched_at or datetime.now(UTC)
         if not offers:
             # Запоминаем и пустой результат, чтобы не дёргать API повторно в пределах TTL
             session.add(

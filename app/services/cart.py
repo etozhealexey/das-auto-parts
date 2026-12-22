@@ -2,11 +2,13 @@
 
 import hashlib
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import uuid4
 
 from sqlalchemy import false, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.config import get_settings
 from app.models import (
@@ -24,12 +26,19 @@ from app.receipt_consent import (
     offers_single_receipt,
 )
 from app.services.checkout_review import (
+    MAX_MONEY,
     MAX_QTY,
     CartError,
     CheckoutReview,
     cart_version,
+    fresh_offers,
     recheck_items,
+    record_limits,
+    same_part,
+    selected_replacement,
+    set_checkout_terms,
 )
+from app.services.pricing.base import normalize_code
 from app.services.pricing.policy import PricePolicy
 from app.services.pricing.service import PricingService, latest_generation, utc_timestamp
 from app.services.supplier_orders import DISABLED_MESSAGE
@@ -129,8 +138,24 @@ class CartQuantityError(CartError):
     """Товар принадлежит покупателю, но количество или предложение изменилось."""
 
 
-async def _cart_offer(session, provider, offer_key):
+def _checkout_query(item_id):
+    # Нормализованные артикулы обычного поиска не содержат двоеточий.
+    return f":checkout:{item_id}"
+
+
+async def _cart_offer(session, provider, offer_key, *, item=None):
+    scope = PriceOffer.query_code.not_like(":checkout:%")
+    if item is not None:
+        # Более свежий поиск, в том числе пустой, отменяет снимок этой строки.
+        newer = aliased(PriceOffer)
+        refreshed = select(newer.id).where(
+            newer.provider == provider,
+            newer.query_code == normalize_code(item.code),
+            newer.fetched_at > PriceOffer.fetched_at,
+        ).correlate(PriceOffer).exists()
+        scope |= (PriceOffer.query_code == _checkout_query(item.id)) & ~refreshed
     lookup = select(PriceOffer).where(
+        scope,
         PriceOffer.provider == provider, PriceOffer.offer_key == offer_key,
         PriceOffer.fetched_at == latest_generation(),
     )
@@ -244,7 +269,9 @@ async def set_qty(
     if qty <= 0:
         await session.delete(item)
     else:
-        offer, fetched_at = await _cart_offer(session, item.provider, item.offer_key)
+        offer, fetched_at = await _cart_offer(
+            session, item.provider, item.offer_key, item=item
+        )
         _check_quantity(_latest_limits(offer, fetched_at, item), qty)
         item.qty = qty
     await session.commit()
@@ -281,10 +308,7 @@ async def merge_cart_on_login(session: AsyncSession, customer: Customer, cart_to
     # Корзина фиксируется вместе с новой сессией в login_customer.
 
 
-async def checkout(
-    session: AsyncSession, customer: Customer, form: CheckoutForm, pricing: PricingService, *, confirmed_version: str
-) -> Order:
-    """Создать заказ из корзины клиента и очистить корзину."""
+async def _locked_checkout_items(session, customer, confirmed_version):
     await _lock_cart(session, customer, None)
     items = list((await session.scalars(
         select(CartItem).where(_owner_filter(customer, None))
@@ -294,6 +318,72 @@ async def checkout(
         raise CartError("Корзина пуста")
     if cart_version(items) != confirmed_version:
         raise CheckoutReview(['Корзина изменилась. Проверьте актуальный состав, цены и сроки.'])
+    return items
+
+
+async def replace_checkout_offer(
+    session: AsyncSession,
+    customer: Customer,
+    pricing: PricingService,
+    *,
+    confirmed_version: str,
+    replacement: str,
+) -> None:
+    items = await get_cart_items(session, customer, None)
+    source_id, _, digest = replacement.partition(".")
+    source = next((i for i in items if str(i.id) == source_id), None)
+    if (
+        source is None
+        or source.provider != pricing.provider.name
+        or len(digest) != 64
+        or cart_version(items) != confirmed_version
+    ):
+        raise CheckoutReview(["Корзина изменилась. Проверьте актуальные предложения."])
+
+    # Пока ждём сеть, покупатель может менять корзину в другой вкладке.
+    offers = await fresh_offers(source, pricing)
+    checked_at = datetime.now(UTC)
+    items = await _locked_checkout_items(session, customer, confirmed_version)
+    source = next(i for i in items if str(i.id) == source_id)
+    raw = selected_replacement(source, items, offers, pricing, confirmed_version, replacement)
+    target = next(
+        (i for i in items if i.provider == source.provider and i.offer_key == raw.offer_key),
+        source,
+    )
+    qty = source.qty + (target.qty if target is not source else 0)
+    _check_quantity(raw, qty)
+    # Не подменяем кэш всех марок ответом по одной. Время снимка — время
+    # проверки, чтобы более новый поиск (включая пустой) мог отменить замену.
+    await pricing._store(session, _checkout_query(target.id), [raw], fetched_at=checked_at)
+    await session.flush()
+    changed = "Предложение обновилось. Повторите проверку заказа."
+    try:
+        cached, fetched_at = await _cart_offer(session, source.provider, raw.offer_key, item=target)
+    except CartQuantityError as exc:
+        raise CheckoutReview([changed]) from exc
+    if not same_part(source, cached) or fetched_at != checked_at:
+        raise CheckoutReview([changed])
+
+    if target is not source:
+        await session.delete(source)
+    target.offer_key = raw.offer_key
+    target.offer_digest = hashlib.sha256(raw.offer_key.encode()).hexdigest()
+    target.brand = raw.brand
+    target.code = raw.code
+    target.name = raw.name
+    target.supplier = raw.supplier
+    target.is_stock = raw.is_stock
+    target.qty = qty
+    record_limits(target, raw, checked_at)
+    set_checkout_terms(target, pricing.policy.apply(raw))
+    await session.commit()
+
+
+async def checkout(
+    session: AsyncSession, customer: Customer, form: CheckoutForm, pricing: PricingService, *, confirmed_version: str
+) -> Order:
+    """Создать заказ из корзины клиента и очистить корзину."""
+    items = await _locked_checkout_items(session, customer, confirmed_version)
     settings = get_settings()
     if (
         form.payment_method in ("standard", PaymentMethod.ONLINE_CARD)
@@ -313,6 +403,9 @@ async def checkout(
         if exc.alternatives and not exc.unavailable:
             await session.commit()
         raise
+    total = cart_total(items)
+    if not 0 < total <= MAX_MONEY:
+        raise CheckoutReview(["Проверьте сумму заказа. Разделите корзину на несколько заказов."])
     if messages:
         # Новые условия сохраняются, но заказ требует отдельного подтверждения.
         await session.commit()
@@ -330,7 +423,7 @@ async def checkout(
         payment_method=(
             None if form.payment_method in ("standard", "tbank_demo") else PaymentMethod(form.payment_method)
         ),
-        total=cart_total(items),
+        total=total,
         delivery_method=form.delivery_method,
         address=form.address.strip() or None,
         contact_name=form.contact_name.strip(),
