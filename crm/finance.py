@@ -119,7 +119,15 @@ async def record(session, user, data, customer_id=None):
     session.add(entry)
     await session.flush()
     audit(
-        session, user, "cash.create", entry.id, kind=kind, amount=str(amount), customer_id=party_id
+        session,
+        user,
+        "cash.create",
+        entry.id,
+        kind=kind,
+        amount=str(amount),
+        customer_id=party_id,
+        order_id=entry.order_id,
+        account_id=entry.account_id,
     )
     return entry
 
@@ -192,7 +200,16 @@ async def reverse(session, user, entry_id, reason):
         actor_id=user.id,
     )
     session.add(new)
-    audit(session, user, "cash.reverse", entry.id, reason=reason)
+    audit(
+        session,
+        user,
+        "cash.reverse",
+        entry.id,
+        reason=reason,
+        amount=str(entry.amount),
+        account_id=entry.account_id,
+        order_id=entry.order_id,
+    )
     return entry.customer_id
 
 

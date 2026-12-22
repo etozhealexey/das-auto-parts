@@ -12,9 +12,10 @@ from crm.inventory import (
     document,
     move_stock,
     receipt_corrections,
+    stock_rows,
     supplier_receipts,
 )
-from crm.models import Product, Stock, StockDocument, StockMovement, Warehouse
+from crm.models import Product, StockDocument, StockMovement, Warehouse
 
 router = APIRouter()
 
@@ -25,12 +26,7 @@ async def stock_page(
 ):
     page = integer(request.query_params.get("page", 1), 1, 100000)
     q = request.query_params.get("q", "")[:200]
-    query = (
-        select(Stock, Product, Warehouse)
-        .join(Product, Product.id == Stock.product_id)
-        .join(Warehouse, Warehouse.id == Stock.warehouse_id)
-        .order_by(Product.name, Warehouse.name)
-    )
+    query = stock_rows()
     if q:
         query = query.where(Product.name.ilike(f"%{q}%") | Product.code.ilike(f"%{q}%"))
     items = (await session.execute(query.offset((page - 1) * 100).limit(101))).all()

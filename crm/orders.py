@@ -11,8 +11,15 @@ from app.models import Customer, LivePaymentAttempt, Order, OrderItem, ReturnReq
 from app.services import tbank_accounting
 from crm.common import STATUS, audit, check_version, integer, money, rounded, text, timestamp
 from crm.finance import guard_charge_reduction
-from crm.inventory import document, move_stock
-from crm.models import OrderLineMeta, OrderMeta, Product, Stock, Warehouse
+from crm.inventory import (
+    RESERVING_STATUSES,
+    check_order_stock,
+    document,
+    move_stock,
+    stock_balances,
+    warehouse_demand,
+)
+from crm.models import OrderLineMeta, OrderMeta, Product, Warehouse
 from crm.purchase_costs import receipt_costs_for_items, validate_sale_receipts
 
 
@@ -203,7 +210,9 @@ async def save_order(session, user, order, meta, data):
             await editable(session, order, meta)
             meta.discount = discount
             await recalculate(session, order, meta)
-    if meta.manual and status in ("done", "shipped") and order.status not in ("done", "shipped"):
+    if meta.manual and status in RESERVING_STATUSES and order.status not in RESERVING_STATUSES:
+        await check_order_stock(session, order.id)
+    if meta.manual and handing_over:
         lines = (
             await session.scalars(
                 select(OrderLineMeta)
@@ -233,7 +242,7 @@ async def save_order(session, user, order, meta, data):
                 )
                 item.supplier_price = rounded(cost / item.qty) if cost is not None else Decimal(0)
                 line.issued = True
-    if status in ("done", "shipped") and order.status not in ("done", "shipped"):
+    if handing_over:
         meta.completed_at = datetime.now(UTC)
     old = order.status
     if status == "cancelled" and old not in {"cancelled", "draft"}:
@@ -260,31 +269,30 @@ async def selected_warehouse(session, value):
 
 
 async def warehouse_by_stock(session, order_id, product_id, qty):
-    # Это только выбор источника. Наличие повторно проверяется под блокировкой при выдаче.
+    # До выбора склада вычитаем и строки самого заказа, в том числе черновика.
+    balances = stock_balances(exclude_order_id=order_id, product_id=product_id)
+    own = (
+        warehouse_demand()
+        .where(OrderItem.order_id == order_id, OrderLineMeta.product_id == product_id)
+        .subquery()
+    )
+    free = balances.c.free - func.coalesce(own.c.qty, 0)
     stocks = (
         await session.execute(
-            select(Stock.warehouse_id, Stock.qty)
-            .where(Stock.product_id == product_id, Stock.qty > 0)
+            select(balances.c.warehouse_id, free)
+            .outerjoin(own, own.c.warehouse_id == balances.c.warehouse_id)
+            .where(free > 0)
             .limit(2)
         )
     ).all()
     prompt = "Выберите склад вручную или укажите «Под заказ»."
     if not stocks:
-        raise HTTPException(409, f"Товара нет на складе. {prompt}")
+        raise HTTPException(409, f"Нет свободного остатка на складе. {prompt}")
     if len(stocks) > 1:
-        raise HTTPException(409, f"Товар есть на нескольких складах. {prompt}")
+        raise HTTPException(409, f"Товар свободен на нескольких складах. {prompt}")
     warehouse_id, available = stocks[0]
-    already_added = await session.scalar(
-        select(func.sum(OrderItem.qty))
-        .join(OrderLineMeta, OrderLineMeta.item_id == OrderItem.id)
-        .where(
-            OrderItem.order_id == order_id,
-            OrderLineMeta.product_id == product_id,
-            OrderLineMeta.warehouse_id == warehouse_id,
-        )
-    )
-    if qty + (already_added or 0) > available:
-        raise HTTPException(409, f"Остатка {available} шт. не хватает на весь заказ. {prompt}")
+    if qty > available:
+        raise HTTPException(409, f"Свободно только {available} шт. {prompt}")
     return warehouse_id
 
 
@@ -324,10 +332,21 @@ async def add_line(session, user, order, meta, data):
     )
     order.items.append(item)
     await session.flush()
+    if warehouse and order.status in RESERVING_STATUSES:
+        await check_order_stock(session, order.id, warehouse, product.id)
     await recalculate(session, order, meta)
     meta.version += 1
     audit(
-        session, user, "order.line.add", order.id, item_id=item.id, qty=qty, warehouse_id=warehouse
+        session,
+        user,
+        "order.line.add",
+        order.id,
+        item_id=item.id,
+        qty=qty,
+        warehouse_id=warehouse,
+        code=item.code,
+        price=str(price),
+        cost=str(cost),
     )
 
 
@@ -362,7 +381,9 @@ async def edit_line(session, user, order, meta, item_id, data):
     if item is None:
         raise HTTPException(404, "Позиция не найдена")
     line = await session.get(OrderLineMeta, item.id)
+    old_warehouse, old_qty = line.warehouse_id, item.qty
     action = data.get("line_action", data.get("action", "save"))
+    old_price = str(line.base_price)
     details = {}
     if action == "source":
         details = await change_source(session, item, line, data)
@@ -379,12 +400,20 @@ async def edit_line(session, user, order, meta, item_id, data):
             current = item.supplier_price
             if line.cost_receipt_movement_id:
                 current = (await receipt_costs_for_items(session, [item.id]))[item.id]
+            details.update(old_cost=str(current), cost=str(cost))
             if cost != current:
                 line.cost_receipt_movement_id = None
                 item.supplier_price = cost
     else:
         raise HTTPException(422, "Неизвестное действие с позицией")
     await session.flush()
+    # Существующий дефицит не мешает уменьшить резерв или изменить цену.
+    if (
+        order.status in RESERVING_STATUSES
+        and line.warehouse_id
+        and (line.warehouse_id != old_warehouse or item.qty > old_qty)
+    ):
+        await check_order_stock(session, order.id, line.warehouse_id, line.product_id)
     await recalculate(session, order, meta)
     meta.version += 1
     audit(
@@ -394,5 +423,9 @@ async def edit_line(session, user, order, meta, item_id, data):
         order.id,
         item_id=item_id,
         action_name=action,
+        code=item.code,
+        old_qty=old_qty,
+        old_price=old_price,
+        **({"qty": item.qty, "price": str(line.base_price)} if action != "delete" else {}),
         **details,
     )

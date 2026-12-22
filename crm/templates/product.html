@@ -1,5 +1,6 @@
 {% extends 'base.html' %}
 {% from 'macros.html' import hidden with context %}
+{% from 'stock_balances.html' import stock_table %}
 {% block content %}
   <h1>
     {{ product.brand }}
@@ -20,12 +21,5 @@
       <p class="muted">Цены уже оформленных заказов сохраняются.</p>
     </div>
   </form>
-  <section class="panel">
-    <h2>Остатки</h2>
-    {% for s,w in stocks %}
-      <p>{{ w.name }}: {{ s.qty }} шт. · {{ s.value|money if s.unpriced_qty == 0 else 'Стоимость не определена' }}</p>
-    {% else %}
-      <p>На складе нет</p>
-    {% endfor %}
-  </section>
+  {{ stock_table(stocks, show_product=False) }}
 {% endblock %}

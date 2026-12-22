@@ -1,5 +1,6 @@
 {% extends 'base.html' %}
 {% from 'macros.html' import pager with context %}
+{% from 'stock_balances.html' import stock_table %}
 {% block content %}
   <div class="page-head">
     <h1>Склад</h1>
@@ -12,36 +13,7 @@
     <input name="q" value="{{ q }}" placeholder="Название или артикул" aria-label="Поиск остатков">
     <button>Найти</button>
   </form>
-  <div class="panel table-wrap">
-    <h2>Остатки</h2>
-    <table>
-      <thead>
-        <tr>
-          <th>Товар</th>
-          <th>Склад</th>
-          <th>Количество</th>
-          <th>Стоимость</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for s,p,w in items %}
-          <tr>
-            <td>
-              <a href="/crm/products/{{ p.id }}">
-                {{ p.brand }}
-                {{ p.code }} · {{ p.name }}</a></td>
-            <td>{{ w.name }}</td>
-            <td>{{ s.qty }}</td>
-            <td>{{ s.value|money if s.unpriced_qty == 0 else 'Стоимость не определена' }}</td>
-          </tr>
-        {% else %}
-          <tr>
-            <td colspan="4">Остатков нет</td>
-          </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
+  {{ stock_table(items) }}
   <div class="panel table-wrap">
     <h2>Движения</h2>
     <table>

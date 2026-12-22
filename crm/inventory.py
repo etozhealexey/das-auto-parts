@@ -2,11 +2,127 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 from fastapi import HTTPException
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, tuple_
 from sqlalchemy.orm import aliased
 
+from app.models import Order, OrderItem
 from crm.common import audit, check_version, document_quantities, rounded, text
-from crm.models import Product, Stock, StockDocument, StockMovement, Warehouse
+from crm.models import (
+    OrderLineMeta,
+    OrderMeta,
+    Product,
+    Stock,
+    StockDocument,
+    StockMovement,
+    Warehouse,
+)
+
+RESERVING_STATUSES = ("new", "waiting", "confirmed")
+
+
+def warehouse_demand():
+    return (
+        select(
+            OrderLineMeta.warehouse_id,
+            OrderLineMeta.product_id,
+            func.sum(OrderItem.qty).label("qty"),
+        )
+        .join(OrderItem, OrderItem.id == OrderLineMeta.item_id)
+        .where(OrderLineMeta.warehouse_id.is_not(None), OrderLineMeta.issued.is_(False))
+        .group_by(OrderLineMeta.warehouse_id, OrderLineMeta.product_id)
+    )
+
+
+def reservations(exclude_order_id=None):
+    query = (
+        warehouse_demand()
+        .join(Order, Order.id == OrderItem.order_id)
+        .join(OrderMeta, OrderMeta.order_id == Order.id)
+        .where(
+            OrderMeta.manual.is_(True),
+            Order.tbank_demo.is_(False),
+            Order.status.in_(RESERVING_STATUSES),
+        )
+    )
+    if exclude_order_id is not None:
+        query = query.where(Order.id != exclude_order_id)
+    return query
+
+
+def stock_balances(*, exclude_order_id=None, product_id=None):
+    """Физический остаток и резерв на одном снимке, включая старые заказы без прихода."""
+    stock = select(Stock)
+    booked = reservations(exclude_order_id)
+    if product_id is not None:
+        stock = stock.where(Stock.product_id == product_id)
+        booked = booked.where(OrderLineMeta.product_id == product_id)
+    stock, booked = stock.subquery(), booked.subquery()
+    on_hand = func.coalesce(stock.c.qty, 0)
+    reserved = func.coalesce(booked.c.qty, 0)
+    return (
+        select(
+            func.coalesce(stock.c.warehouse_id, booked.c.warehouse_id).label("warehouse_id"),
+            func.coalesce(stock.c.product_id, booked.c.product_id).label("product_id"),
+            on_hand.label("on_hand"),
+            reserved.label("reserved"),
+            (on_hand - reserved).label("free"),
+            stock.c.value,
+            stock.c.unpriced_qty,
+        )
+        .select_from(stock)
+        .join(
+            booked,
+            (stock.c.warehouse_id == booked.c.warehouse_id)
+            & (stock.c.product_id == booked.c.product_id),
+            full=True,
+        )
+        .subquery()
+    )
+
+
+def stock_rows(product_id=None):
+    balances = stock_balances(product_id=product_id)
+    return (
+        select(balances, Product, Warehouse.name.label("warehouse_name"))
+        .select_from(balances)
+        .join(Product, Product.id == balances.c.product_id)
+        .join(Warehouse, Warehouse.id == balances.c.warehouse_id)
+        .order_by(Product.name, Warehouse.name, Product.id)
+    )
+
+
+async def require_free_stock(session, warehouse_id, product_id, requested, free):
+    if requested > free:
+        product = await session.get(Product, product_id)
+        warehouse = await session.get(Warehouse, warehouse_id)
+        raise HTTPException(
+            409,
+            f"Недостаточно на складе «{warehouse.name}» для {product.code}. "
+            f"Требуется {requested} шт., свободно {max(0, free)} шт. "
+            "Проверьте открытые заказы и остаток.",
+        )
+
+
+async def check_order_stock(session, order_id, warehouse_id=None, product_id=None):
+    demand = warehouse_demand().where(OrderItem.order_id == order_id)
+    if warehouse_id is not None:
+        demand = demand.where(
+            OrderLineMeta.warehouse_id == warehouse_id, OrderLineMeta.product_id == product_id
+        )
+    needed = {(w, p): qty for w, p, qty in await session.execute(demand)}
+    if not needed:
+        return
+    for wid in sorted({w for w, _ in needed}):
+        await lock_warehouse(session, wid)
+    # Отдельный SELECT после ожидания блокировок видит уже проведённые резервы.
+    balances = stock_balances(exclude_order_id=order_id, product_id=product_id)
+    w, p = balances.c.warehouse_id, balances.c.product_id
+    rows = await session.execute(
+        select(w, p, balances.c.free).where(tuple_(w, p).in_(list(needed)))
+    )
+    available = {(w, p): free for w, p, free in rows}
+    for (wid, pid), qty in needed.items():
+        await require_free_stock(session, wid, pid, qty, available.get((wid, pid), 0))
 
 
 def stock_valuation(stock, qty, cost, exact_value, source_known):
@@ -74,6 +190,20 @@ async def move_stock(
     remaining_qty = stock.qty + qty
     if remaining_qty < 0:
         raise HTTPException(409, f"Недостаточно на складе: {product.code}. Остаток {stock.qty}")
+    if qty < 0:
+        own_order = document.order_id if document.kind == "issue" else None
+        booked = (
+            reservations(own_order)
+            .where(
+                OrderLineMeta.warehouse_id == document.warehouse_id,
+                OrderLineMeta.product_id == product_id,
+            )
+            .subquery()
+        )
+        reserved = await session.scalar(select(booked.c.qty)) or 0
+        await require_free_stock(
+            session, document.warehouse_id, product_id, -qty, stock.qty - reserved
+        )
     value, known, unpriced_qty = stock_valuation(stock, qty, cost, exact_value, source_known)
     remaining_value = stock.value + value
     if remaining_value < 0 or (remaining_qty == 0 and remaining_value != 0):
@@ -115,8 +245,10 @@ def all_costs_known():
 
 
 async def lock_warehouse(session, warehouse_id):
+    # FOR NO KEY UPDATE сериализует складские операции и совместим с KEY SHARE,
+    # взятым при сохранении ссылки строки заказа на склад. Не повышаем до FOR UPDATE.
     warehouse = await session.scalar(
-        select(Warehouse).where(Warehouse.id == warehouse_id).with_for_update()
+        select(Warehouse).where(Warehouse.id == warehouse_id).with_for_update(key_share=True)
     )
     if warehouse is None:
         raise HTTPException(404, "Склад не найден")

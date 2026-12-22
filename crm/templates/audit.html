@@ -1,0 +1,37 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import pager with context %}
+{% block content %}
+  <h1>Журнал действий</h1>
+  <form class="toolbar">
+    <label>Операция
+      <select name="action">
+        <option value="">Все операции</option>
+        {% for key, label in actions.items() %}
+          <option value="{{ key }}" {% if key == action %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Номер менеджера<input type="number" min="1" name="actor" value="{{ actor or '' }}"></label>
+    <label>Номер записи<input type="number" min="1" name="entity" value="{{ entity or '' }}"></label>
+    <button>Показать</button>
+    <a class="button light" href="/crm/audit">Сбросить</a>
+  </form>
+  <section class="panel table-wrap">
+    <table>
+      <thead><tr><th>Дата и время</th><th>Менеджер</th><th>Операция</th><th>Изменения</th></tr></thead>
+      <tbody>
+        {% for stamp, actor_id, who, name, number, href, info in rows %}
+          <tr>
+            <td>{{ stamp|date('%d.%m.%Y %H:%M') }}</td>
+            <td>{{ who }} · №{{ actor_id }}</td>
+            <td>{% if href %}<a href="{{ href }}">{% endif %}{{ name }}{% if number %} №{{ number }}{% endif %}{% if href %}</a>{% endif %}</td>
+            <td>{{ info or '—' }}</td>
+          </tr>
+        {% else %}
+          <tr><td colspan="4">Операций по этому фильтру нет.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {{ pager(page, more) }}
+  </section>
+{% endblock %}

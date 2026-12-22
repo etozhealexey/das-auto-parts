@@ -21,7 +21,8 @@ from crm.common import (
     text,
 )
 from crm.finance import supplier_statement
-from crm.models import CashAccount, Party, Product, Warehouse
+from crm.inventory import stock_rows
+from crm.models import CashAccount, Party, Product
 from crm.orders import code_key
 
 router = APIRouter()
@@ -244,18 +245,10 @@ async def product_detail(
     user=Depends(manager),
     session: AsyncSession = Depends(get_session),
 ):
-    from crm.models import Stock
-
     product = await session.get(Product, product_id)
     if not product:
         raise HTTPException(404, "Товар не найден")
-    stocks = (
-        await session.execute(
-            select(Stock, Warehouse)
-            .join(Warehouse, Warehouse.id == Stock.warehouse_id)
-            .where(Stock.product_id == product_id)
-        )
-    ).all()
+    stocks = (await session.execute(stock_rows(product_id))).all()
     return render(request, user, "product.html", active="products", product=product, stocks=stocks)
 
 
@@ -275,10 +268,21 @@ async def product_save(
     if not product:
         raise HTTPException(404, "Товар не найден")
     check_version(data, product.version)
+    old_price, old_cost = product.price, product.cost
     product.version += 1
     product.name = text(data, "name", 300, True)
     product.price = money(data.get("price"))
     product.cost = money(data.get("cost"))
     product.active = data.get("active") == "yes"
-    audit(session, user, "product.save", product.id)
+    audit(
+        session,
+        user,
+        "product.save",
+        product.id,
+        code=product.code,
+        old_price=str(old_price),
+        price=str(product.price),
+        old_cost=str(old_cost),
+        cost=str(product.cost),
+    )
     return await finish(session, op, f"/crm/products/{product.id}")

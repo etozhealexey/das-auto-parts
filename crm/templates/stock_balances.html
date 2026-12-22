@@ -1,0 +1,53 @@
+{% macro stock_table(items, show_product=True) %}
+  <div class="panel table-wrap">
+    <h2>Остатки</h2>
+    <p class="muted">Товар зарезервирован для заказов в статусах «Заявка», «Ожидает запчасти» и «В работе». Черновики и позиции «Под заказ» резерв не создают.</p>
+    <table>
+      <thead>
+        <tr>
+          {% if show_product %}<th>Товар</th>{% endif %}
+          <th>Склад</th>
+          <th class="number">На складе</th>
+          <th class="number">В открытых заказах</th>
+          <th class="number">Свободно</th>
+          <th class="number">Стоимость</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for s in items %}
+          <tr>
+            {% if show_product %}
+              {% set p = s.Product %}
+              <td>
+                <a href="/crm/products/{{ p.id }}">{{ p.brand }} {{ p.code }} · {{ p.name }}</a>
+              </td>
+            {% endif %}
+            <td>{{ s.warehouse_name }}</td>
+            <td class="number">{{ s.on_hand }}</td>
+            <td class="number">{{ s.reserved }}</td>
+            <td class="number">
+              {% if s.free < 0 %}
+                <strong class="danger">{{ s.free }} · Дефицит</strong>
+              {% else %}
+                {{ s.free }}
+              {% endif %}
+            </td>
+            <td class="number">
+              {% if s.value is none %}
+                —
+              {% elif s.unpriced_qty == 0 %}
+                {{ s.value|money }}
+              {% else %}
+                Стоимость не определена
+              {% endif %}
+            </td>
+          </tr>
+        {% else %}
+          <tr>
+            <td colspan="{{ 6 if show_product else 5 }}">Остатков нет</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+{% endmacro %}

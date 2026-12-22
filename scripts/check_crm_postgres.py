@@ -29,7 +29,15 @@ from app.models import Customer, Order, OrderItem, Payment, ReturnLine, ReturnRe
 from app.services.auth import hash_password
 from crm import web_directory, web_orders
 from crm.main import app as crm
-from crm.models import CashAccount, CashEntry, ReturnCredit, Stock, StockMovement
+from crm.models import (
+    CashAccount,
+    CashEntry,
+    OrderLineMeta,
+    ReturnCredit,
+    Stock,
+    StockMovement,
+    Warehouse,
+)
 
 
 async def check_form_snapshots(factory, order_id, customer_id):
@@ -62,6 +70,31 @@ async def check_form_snapshots(factory, order_id, customer_id):
             await writer.rollback()
             await reader.rollback()
             assert await writer.scalar(select_row.with_for_update(nowait=True))
+
+
+async def race_for_last_unit(factory, *requests):
+    # Обе транзакции должны дойти до блокировки склада. В том числе после того,
+    # как при смене источника обе получили KEY SHARE на склад через внешний ключ.
+    waiters = text("""
+        SELECT count(DISTINCT blocked.pid)
+        FROM pg_locks blocked JOIN pg_locks warehouses USING (pid)
+        WHERE NOT blocked.granted AND warehouses.relation = 'crm_warehouses'::regclass
+    """)
+    async with factory() as holder:
+        await holder.scalar(
+            select(Warehouse.id).where(Warehouse.id == 1).with_for_update(key_share=True)
+        )
+        pending = asyncio.gather(*requests)
+        try:
+            async with asyncio.timeout(10):
+                while not pending.done() and await holder.scalar(waiters) < 2:
+                    await asyncio.sleep(0.01)
+        finally:
+            await holder.rollback()
+            responses = await pending
+    codes = [response.status_code for response in responses]
+    assert sorted(codes) == [303, 409], codes
+    return codes
 
 
 async def main():
@@ -129,11 +162,15 @@ async def main():
             path, data={"csrf": csrf, "request_key": key or secrets.token_hex(16), **data}
         )
 
-    async def order(pair):
+    async def order(pair, customer_id=3, qty=2, warehouse_id="1"):
         r = await post(
             pair,
             "/crm/orders/new",
-            {"customer_id": "3", "start": "2026-11-26T09:00", "end": "2026-11-26T18:00"},
+            {
+                "customer_id": str(customer_id),
+                "start": "2026-11-26T09:00",
+                "end": "2026-11-26T18:00",
+            },
         )
         assert r.status_code == 303, r.text
         oid = int(r.headers["location"].rsplit("/", 1)[1])
@@ -144,10 +181,10 @@ async def main():
                 "version": "1",
                 "code": "PG-1",
                 "name": "Тестовая деталь",
-                "qty": "2",
+                "qty": str(qty),
                 "price": "20.00",
                 "cost": "10",
-                "warehouse_id": "1",
+                "warehouse_id": warehouse_id,
             },
         )
         assert r.status_code == 303, r.text
@@ -318,6 +355,58 @@ async def main():
             assert (stock.qty, stock.value) == (1, 10)
             assert await s.scalar(select(func.sum(StockMovement.supplier_amount))) == -10
         report["concurrent_return_and_receipt_correction_single_postings"] = True
+        # Разные покупатели не делят блокировку взаиморасчётов. Оба менеджера
+        # пытаются перевести черновики в работу на одну и ту же последнюю деталь.
+        async with factory() as s:
+            other = await s.scalar(
+                select(Customer.id).where(Customer.email == "pg-register@example.test")
+            )
+        first = await order(a, qty=1, warehouse_id="auto")
+        second = await order(b, customer_id=other, qty=1, warehouse_id="auto")
+        reserve = {**payload, "status": "confirmed"}
+        codes = await race_for_last_unit(
+            factory,
+            post(a, f"/crm/orders/{first}", reserve),
+            post(b, f"/crm/orders/{second}", reserve),
+        )
+        async with factory() as s:
+            statuses = await s.scalars(select(Order.status).where(Order.id.in_([first, second])))
+            assert sorted(statuses) == ["confirmed", "draft"]
+            stock = await s.get(Stock, (1, 1))
+            assert (stock.qty, stock.value) == (1, 10)
+        report["concurrent_reservation_last_unit"] = codes
+
+        # Освобождаем деталь и переводим оба заказа на «Под заказ».
+        paths = []
+        for pair, oid, code in zip((a, b), (first, second), codes, strict=True):
+            async with factory() as s:
+                item_id = await s.scalar(select(OrderItem.id).where(OrderItem.order_id == oid))
+            path = f"/crm/orders/{oid}/lines/{item_id}"
+            source = {
+                "line_action": "source",
+                "warehouse_id": "",
+                "version": 3 if code == 303 else 2,
+            }
+            assert (await post(pair, path, source)).status_code == 303
+            if code == 409:
+                confirm = await post(pair, f"/crm/orders/{oid}", {**reserve, "version": 3})
+                assert confirm.status_code == 303
+            paths.append(path)
+        source = {"line_action": "source", "warehouse_id": 1, "version": 4}
+        codes = await race_for_last_unit(
+            factory, post(a, paths[0], source), post(b, paths[1], source)
+        )
+        async with factory() as s:
+            sources = await s.scalars(
+                select(OrderLineMeta.warehouse_id)
+                .join(OrderItem, OrderItem.id == OrderLineMeta.item_id)
+                .where(OrderItem.order_id.in_([first, second]))
+                .order_by(OrderItem.order_id)
+            )
+            assert sources.all() == [1 if code == 303 else None for code in codes]
+            stock = await s.get(Stock, (1, 1))
+            assert (stock.qty, stock.value) == (1, 10)
+        report["concurrent_source_last_unit"] = codes
         await check_form_snapshots(factory, oa, 3)
         report["consistent_order_and_customer_forms"] = True
         for path in (
@@ -326,6 +415,7 @@ async def main():
             "/crm/customers",
             "/crm/customers/3",
             "/crm/products",
+            "/crm/products/1",
             "/crm/stock",
             "/crm/money",
             "/crm/reports",
