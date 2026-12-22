@@ -7,28 +7,26 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from app.db import get_session
-from app.models import Customer, Order, ReturnLine
-from app.services.settlements import credited_lines, customer_totals
+from app.models import Customer, Order
+from app.services.settlements import customer_totals
 from crm import documents
 from crm.common import TZ, audit, finish, integer, local, manager, mutation, redirect, render, text
 from crm.inventory import supplier_receipts
 from crm.models import (
     CashAccount,
     CashEntry,
-    OrderMeta,
     Organization,
     PrintDocument,
-    ReturnCredit,
     Stock,
     Warehouse,
 )
 from crm.orders import get_order, version
-from crm.report_profit import gross_profit
+from crm.report_profit import missing_cost_details, sales_report
 
 router = APIRouter()
+MISSING_PAGE_SIZE = 100
 
 
 @router.get("/settings")
@@ -133,20 +131,7 @@ def period(request):
 
 async def report_data(session, start, end):
     since, until = start.astimezone(UTC), end.astimezone(UTC)
-    stamp = func.coalesce(OrderMeta.completed_at, Order.created_at)
-    sold = (
-        await session.execute(
-            select(Order, stamp)
-            .outerjoin(OrderMeta, OrderMeta.order_id == Order.id)
-            .where(
-                Order.tbank_demo.is_(False),
-                Order.status.in_(["done", "shipped"]),
-                stamp >= since,
-                stamp < until,
-            )
-            .options(selectinload(Order.items), selectinload(Order.customer))
-        )
-    ).all()
+    sales = await sales_report(session, since, until)
     entries = (
         await session.scalars(
             select(CashEntry)
@@ -155,18 +140,6 @@ async def report_data(session, start, end):
         )
     ).all()
     accounts = (await session.scalars(select(CashAccount).order_by(CashAccount.id))).all()
-    credits = (
-        await session.execute(
-            credited_lines()
-            .add_columns(ReturnLine.order_item_id)
-            .where(ReturnCredit.created_at >= since, ReturnCredit.created_at < until)
-            .order_by(ReturnCredit.id)
-        )
-    ).all()
-    revenue = sum((o.total for o, _ in sold), Decimal(0)) - sum(
-        c.price * c.qty for c, _, _ in credits
-    )
-    profit = await gross_profit(session, sold, credits)
     stocks = (
         await session.execute(
             select(
@@ -265,12 +238,12 @@ async def report_data(session, start, end):
     daily = list(by_day.values())
     maximum = max([Decimal(1)] + [max(d["income"], d["expense"]) for d in daily])
     return {
-        "sold": sold,
-        "credits": credits,
+        "sold": sales.sold,
+        "credits": sales.credits,
         "entries": entries,
         "accounts": accounts,
-        "revenue": revenue,
-        "profit": profit,
+        "revenue": sales.revenue,
+        "profit": sales.profit,
         "income": sum(day["income"] for day in daily),
         "expense": sum(day["expense"] for day in daily),
         "stocks": stocks,
@@ -289,6 +262,11 @@ async def reports(
     request: Request, user=Depends(manager), session: AsyncSession = Depends(get_session)
 ):
     start, end = period(request)
+    data = await report_data(session, start, end)
+    missing = data["profit"].missing
+    page = integer(request.query_params.get("page", 1))
+    page = min(page, max(1, (len(missing) + MISSING_PAGE_SIZE - 1) // MISSING_PAGE_SIZE))
+    offset = (page - 1) * MISSING_PAGE_SIZE
     return render(
         request,
         user,
@@ -296,7 +274,12 @@ async def reports(
         active="reports",
         start=start.date(),
         end=(end - timedelta(days=1)).date(),
-        **await report_data(session, start, end),
+        missing_costs=await missing_cost_details(
+            session, missing[offset : offset + MISSING_PAGE_SIZE]
+        ),
+        page=page,
+        more=offset + MISSING_PAGE_SIZE < len(missing),
+        **data,
     )
 
 
@@ -326,6 +309,18 @@ async def export(
                 profit.missing_revenue,
             ]
         )
+        for line, item in await missing_cost_details(session, profit.missing):
+            writer.writerow(
+                [
+                    f"Без закупки · {line.operation}",
+                    (
+                        f"Заказ {item.number} · {item.brand} {item.code} · "
+                        f"{line.reason(item.provider)} · /crm/orders/{item.order_id}"
+                    ),
+                    local(line.stamp).date(),
+                    line.revenue,
+                ]
+            )
     for order, stamp in data["sold"]:
         writer.writerow(["Продажа", safe(order.number), local(stamp).date(), order.total])
     for credit, request_row, _ in data["credits"]:

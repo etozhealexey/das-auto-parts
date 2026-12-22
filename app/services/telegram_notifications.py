@@ -134,9 +134,12 @@ def _order_request(
 
 
 class DeliveryError(Exception):
-    def __init__(self, reason: str, retry_after: int = 0):
+    def __init__(self, reason: str, retry_after: int = 0, *, uncertain: bool = False):
         super().__init__(reason)
         self.retry_after = retry_after
+        # При потере подтверждения сообщение могло дойти. Стратегию повтора
+        # выбирает вызывающая служба, очередь заказов сохраняет прежнее поведение.
+        self.uncertain = uncertain
 
 
 async def _api(transport: httpx.AsyncBaseTransport, token: str, method: str, **request_body):
@@ -158,7 +161,12 @@ async def _api(transport: httpx.AsyncBaseTransport, token: str, method: str, **r
     parameters = body.get("parameters") if isinstance(body, dict) else None
     retry = parameters.get("retry_after") if isinstance(parameters, dict) else None
     retry_after = retry if type(retry) is int and 0 < retry <= 2**31 - 1 else 0
-    raise DeliveryError(f"Telegram HTTP {response.status_code}", retry_after)
+    rejected = isinstance(body, dict) and body.get("ok") is False
+    raise DeliveryError(
+        f"Telegram HTTP {response.status_code}",
+        retry_after,
+        uncertain=method != "getChat" and not rejected,
+    )
 
 
 async def _send(
@@ -175,6 +183,7 @@ async def send_to_group(transport, settings, method, **body):
     """Отправка только в настроенную закрытую группу с проверкой перед каждым сообщением."""
     token = settings.telegram_bot_token.get_secret_value()
     context_token = _telegram_request.set(True)
+    sending = False
     try:
         async with asyncio.timeout(SEND_TIMEOUT):
             chat = await _api(
@@ -182,11 +191,19 @@ async def send_to_group(transport, settings, method, **body):
             )
             if private_group_id(chat) != int(settings.telegram_chat_id):
                 raise DeliveryError("адресат не подтверждён как закрытая группа")
+            sending = True
             message = await _api(transport, token, method, **body)
             if not isinstance(message, dict) or type(message.get("message_id")) is not int:
-                raise DeliveryError("Telegram не подтвердил отправку")
-    except (httpx.HTTPError, OSError, ValueError):
-        raise DeliveryError("сеть или некорректный ответ") from None
+                raise DeliveryError("Telegram не подтвердил отправку", uncertain=True)
+    except (httpx.HTTPError, OSError, ValueError) as exc:
+        # При ошибке соединения или ожидании свободного подключения запрос
+        # ещё не отправлен. Тайм-аут записи или чтения уже неоднозначен.
+        before_request = isinstance(
+            exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+        )
+        raise DeliveryError(
+            "сеть или некорректный ответ", uncertain=sending and not before_request
+        ) from None
     finally:
         _telegram_request.reset(context_token)
 

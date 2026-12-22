@@ -1,4 +1,5 @@
 {% extends 'base.html' %}
+{% from 'macros.html' import pager with context %}
 {% block content %}
   <h1>Отчёты</h1>
   <form class="toolbar">
@@ -30,6 +31,7 @@
       {% if profit.missing_lines %}
         <small>Строк операций без закупки: {{ profit.missing_lines }}.
           Реализация по ним за вычетом возвратов: {{ profit.missing_revenue|money }}.</small>
+        <small><a href="#missing-costs">Показать позиции</a></small>
       {% endif %}
     </article>
     <article>
@@ -38,6 +40,37 @@
       {% if partial_purchases %}<small>В сумму вошли только закупки с известной ценой.</small>{% endif %}
     </article>
   </div>
+  {% if missing_costs %}
+    <section class="panel table-wrap" id="missing-costs">
+      <h2>Позиции без закупочной цены</h2>
+      <p>Эти операции не вошли в валовую прибыль. Чтобы проверить закупку, откройте заказ.</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Дата</th>
+            <th>Заказ</th>
+            <th>Операция</th>
+            <th>Артикул</th>
+            <th class="number">Реализация</th>
+            <th>Причина</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for line, item in missing_costs %}
+            <tr>
+              <td>{{ local(line.stamp).strftime('%d.%m.%Y') }}</td>
+              <td><a href="/crm/orders/{{ item.order_id }}">{{ item.number }}</a></td>
+              <td>{{ line.operation }}</td>
+              <td>{{ item.code }}<small>{{ item.brand }}</small></td>
+              <td class="number">{{ line.revenue|money }}</td>
+              <td>{{ line.reason(item.provider) }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% if page > 1 or more %}{{ pager(page, more) }}{% endif %}
+    </section>
+  {% endif %}
   <section class="panel">
     <h2>Приход и расход по дням</h2>
     <div class="chart" role="img" aria-label="График прихода и расхода за период">
