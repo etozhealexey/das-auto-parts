@@ -605,7 +605,7 @@ async def _save_failed(
     return record
 
 
-async def refresh_loop(stop: asyncio.Event) -> None:
+async def refresh_loop(stop: asyncio.Event, *, heartbeat: Path | None = None) -> None:
     """Фоновый цикл в процессе приложения: импорт прайса по расписанию.
 
     Первая проверка через FIRST_CHECK_DELAY секунд после старта, затем раз в
@@ -624,10 +624,21 @@ async def refresh_loop(stop: asyncio.Event) -> None:
         except TimeoutError:
             pass
         timeout = interval
+        outcome = "error"
         try:
             record = await run_import()
+            # Пустой ящик и HTTP 304 тоже подтверждают работу планировщика.
+            # Записанные в БД ошибки разбирает монитор по истории импорта.
+            outcome = "ok"
             # Быстро разобрать накопившиеся письма, в покое используется обычный интервал.
             if settings.price_list_source == "mail" and record and record.etag:
                 timeout = FIRST_CHECK_DELAY
-        except Exception:
-            log.exception("Сбой цикла обновления прайса")
+        except Exception as exc:  # noqa: BLE001 — сохраняем цикл, скрываем данные источника
+            log.error("Сбой цикла обновления прайса (%s)", type(exc).__name__)
+        if heartbeat is not None:
+            try:
+                pending = heartbeat.with_suffix(".tmp")
+                pending.write_text(outcome)
+                pending.replace(heartbeat)
+            except OSError:
+                log.error("Не удалось записать состояние проверки прайса")

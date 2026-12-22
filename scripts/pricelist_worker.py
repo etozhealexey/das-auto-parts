@@ -2,7 +2,9 @@
 
 import asyncio
 import logging
+import os
 import signal
+from pathlib import Path
 
 from app.services.pricelist.importer import refresh_loop
 
@@ -13,7 +15,8 @@ async def main() -> None:
     for sig in (signal.SIGTERM, signal.SIGINT):
         # Дождаться текущего импорта, не начиная следующий.
         loop.add_signal_handler(sig, stop.set)
-    await refresh_loop(stop)
+    directory = os.getenv("STATE_DIRECTORY")
+    await refresh_loop(stop, heartbeat=Path(directory) / "heartbeat" if directory else None)
 
 
 if __name__ == "__main__":
