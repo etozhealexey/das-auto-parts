@@ -1,0 +1,10 @@
+[Unit]
+Description=Check pending Das-Auto-Parts T-Bank payments every five minutes
+
+[Timer]
+OnCalendar=*-*-* *:00/5:00 UTC
+AccuracySec=5s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
 
-from sqlalchemy import case, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -486,6 +486,59 @@ async def refresh_payment(session: AsyncSession, order: Order, client: TBankClie
         return
     payment = await client.get_state(payment_id)
     await _record(session, order_id, bank_order_id, payment, model)
+
+
+async def payments_to_recheck(
+    session: AsyncSession, client: TBankClient, cutoff: datetime, limit: int
+):
+    """Только открытые платежи рабочего терминала с известным PaymentId."""
+    if not client.is_live:
+        return []
+    a = LivePaymentAttempt
+    query = (
+        accounting.pending_attempts()
+        .with_only_columns(a.order_id, a.bank_order_id, a.payment_id)
+        .join(Order, Order.id == a.order_id)
+        .where(
+            Order.tbank_demo.is_(False),
+            a.terminal_digest == _digest(client.terminal_key),
+            a.payment_id != "",
+            a.created_at <= cutoff,
+        )
+        # При недоступности банка старые формы не должны постоянно занимать весь лимит.
+        .order_by(func.random())
+        .limit(limit)
+    )
+    return (await session.execute(query)).all()
+
+
+async def recheck_payment(
+    session: AsyncSession, client: TBankClient, order_id: int, bank_order_id: str, payment_id: str
+) -> bool:
+    """Сверяет именно отобранную попытку. Новая попытка не должна вызвать CheckOrder."""
+    if not client.is_live or not payment_id:
+        return False
+    async with _locked_order(session, order_id, LivePaymentAttempt) as order:
+        # После позднего подтверждения другой попытки она может стать первой
+        # в интерфейсе. Каждую фактическую оплату сверяем независимо от этого.
+        a = LivePaymentAttempt
+        attempt = await session.scalar(
+            accounting.pending_attempts()
+            .with_only_columns(a)
+            .where(
+                a.order_id == order.id,
+                a.bank_order_id == bank_order_id,
+                a.payment_id == payment_id,
+                a.terminal_digest == _digest(client.terminal_key),
+            )
+            .execution_options(populate_existing=True)
+        )
+        if not attempt:
+            return False
+        _check_order(order, attempt, client.terminal_key)
+    payment = await client.get_state(payment_id)
+    await _record(session, order_id, bank_order_id, payment, LivePaymentAttempt)
+    return True
 
 
 async def apply_notification(

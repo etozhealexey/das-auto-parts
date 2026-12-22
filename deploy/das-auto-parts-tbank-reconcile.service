@@ -1,0 +1,18 @@
+[Unit]
+Description=Das-Auto-Parts pending T-Bank payment reconciliation
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=dasauto
+Group=dasauto
+WorkingDirectory=/srv/das-auto-parts
+ExecStart=/srv/das-auto-parts/.venv/bin/python -B -m scripts.reconcile_tbank
+TimeoutStartSec=4min
+MemoryMax=192M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+UMask=0077
