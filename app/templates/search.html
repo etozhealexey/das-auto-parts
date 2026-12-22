@@ -16,6 +16,17 @@
       <span>· искомая деталь: {{ result.originals|length }}</span>
       <span>· аналоги: {{ result.analog_groups|length }} позиций, {{ result.analogs_count }} предложений</span>
       {% if provider != 'autoeuro' %}<span>· источник: демо-данные</span>{% endif %}
+      {% if article_code %}
+        {% if is_favorite %}
+          <a class="btn ghost small" href="/my-parts">★ В избранном</a>
+        {% else %}
+          <form method="post" action="/my-parts">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <input type="hidden" name="code" value="{{ article_code }}">
+            <button type="submit" class="btn ghost small" name="action" value="add">☆ В избранное</button>
+          </form>
+        {% endif %}
+      {% endif %}
       <a class="btn ghost small" href="/search?q={{ q|urlencode }}&mode=article&refresh=1" style="margin-left:auto;">Обновить цены</a>
     </div>
 

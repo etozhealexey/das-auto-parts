@@ -12,7 +12,8 @@ from sqlalchemy.orm import selectinload
 from app.csrf import form_data
 from app.db import get_session
 from app.deps import get_current_customer
-from app.models import Estimate, EstimateLine, Vehicle
+from app.models import CustomerArticles, Estimate, EstimateLine, Vehicle
+from app.services import saved_parts
 from app.services.settlements import statement
 from app.templating import templates
 
@@ -345,3 +346,34 @@ async def settlements(
         active="settlements",
         **await statement(session, customer.id),
     )
+
+
+@router.get("/my-parts")
+async def my_parts(request: Request, customer=Depends(member), session=Depends(get_session)):
+    saved = await session.get(CustomerArticles, customer.id)
+    response = render(
+        request, customer, "my_parts.html",
+        recent=saved.recent if saved else [], favorites=saved.favorites if saved else [],
+    )
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+@router.post("/my-parts")
+async def change_parts(request: Request, customer=Depends(member), session=Depends(get_session)):
+    data = await form_data(request)
+    action = data.get("action")
+    code = saved_parts.article(str(data.get("code", "")))
+    if action not in ("add", "remove", "clear") or (action != "clear" and not code):
+        raise HTTPException(422, "Проверьте артикул и действие.")
+    saved = await saved_parts.locked_list(session, customer.id)
+    if action == "clear":
+        saved.recent = []
+    elif action == "remove":
+        saved.favorites = [v for v in saved.favorites if v != code]
+    elif code not in saved.favorites:
+        if len(saved.favorites) >= saved_parts.MAX_FAVORITES:
+            raise HTTPException(409, "В избранном уже 100 артикулов. Удалите ненужные.")
+        saved.favorites = [code, *saved.favorites]
+    await session.commit()
+    return RedirectResponse("/my-parts", status_code=303)

@@ -115,6 +115,16 @@ class Customer(Base):
     )
 
 
+class CustomerArticles(Base):
+    __tablename__ = "customer_articles"
+
+    customer_id: Mapped[int] = mapped_column(
+        ForeignKey("customers.id", ondelete="CASCADE"), primary_key=True
+    )
+    favorites: Mapped[list[str]] = mapped_column(JSON, default=list)
+    recent: Mapped[list[str]] = mapped_column(JSON, default=list)
+
+
 class CustomerSession(Base):
     __tablename__ = "customer_sessions"
 

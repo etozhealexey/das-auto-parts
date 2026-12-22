@@ -13,6 +13,7 @@ from app.db import get_session
 from app.deps import get_current_customer, login_redirect
 from app.models import Customer, Estimate, NewsItem, Order, PaymentMethod, Promo, Vehicle
 from app.routers.api import refresh_limit
+from app.services import saved_parts
 from app.services.acquiring import payment_view
 from app.services.checkout_review import delivery_range
 from app.services.pricelist import catalog
@@ -105,9 +106,17 @@ async def search(
     request: Request,
     # Читаем сессию клиента после поиска: её транзакция не должна ждать поставщика.
     context: dict = Depends(search_context),
+    session: AsyncSession = Depends(get_session),
     customer: Customer | None = Depends(get_current_customer),
 ):
-    return render(request, "search.html", active=None, customer=customer, **context)
+    code = saved_parts.article(context["q"])
+    if customer and code and context["mode"] == "article" and not context["error"]:
+        context["article_code"] = code
+        context["is_favorite"] = await saved_parts.remember(session, customer.id, code)
+    response = render(request, "search.html", active=None, customer=customer, **context)
+    if customer:
+        response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 @router.get("/orders", response_class=HTMLResponse)

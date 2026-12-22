@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}Мои артикулы — {{ settings.site_name }}{% endblock %}
+{% macro parts_list(codes, favorites, recent=false) %}
+  <div class="panel">
+    {% for code in codes %}
+      <div class="search-meta">
+        <a class="q" href="/search?q={{ code|urlencode }}&mode=article">{{ code }}</a>
+        {% if recent and code in favorites %}
+          <span>В избранном</span>
+        {% else %}
+          <form method="post" action="/my-parts" style="margin-left:auto">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <input type="hidden" name="code" value="{{ code }}">
+            <button type="submit" class="btn ghost small" name="action" value="{{ 'add' if recent else 'remove' }}">
+              {{ 'В избранное' if recent else 'Убрать из избранного' }}
+            </button>
+          </form>
+        {% endif %}
+      </div>
+    {% else %}
+      <p class="muted">{{ 'Недавних поисков пока нет.' if recent else 'Здесь появятся артикулы, которые вы добавите в избранное при поиске.' }}</p>
+    {% endfor %}
+  </div>
+{% endmacro %}
+{% block content %}
+<div class="wrap section">
+  <h1 class="page-title">Мои артикулы</h1>
+  <p>Нажмите на артикул, чтобы посмотреть актуальные предложения.</p>
+  <section class="section">
+    <div class="section-head"><h2>Избранное</h2></div>
+    {{ parts_list(favorites, favorites) }}
+  </section>
+  <section>
+    <div class="section-head">
+      <h2>История поиска</h2>
+      {% if recent %}
+      <form method="post" action="/my-parts">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button type="submit" name="action" value="clear" class="link-btn">Очистить историю</button>
+      </form>
+      {% endif %}
+    </div>
+    {{ parts_list(recent, favorites, true) }}
+  </section>
+</div>
+{% endblock %}
