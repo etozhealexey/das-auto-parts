@@ -34,13 +34,24 @@ class OfferGroup:
     offers: list[Offer] = field(default_factory=list)
 
     @property
+    def cheapest(self) -> Offer | None:
+        """Цена, наличие и срок в строке аналога относятся к одному предложению."""
+        return min(
+            (o for o in self.offers if o.can_order),
+            key=lambda o: (o.price, *delivery_sort(o)),
+            default=None,
+        )
+
+    @property
     def featured(self) -> list[FeaturedOffer]:
-        available = [o for o in self.offers if o.can_order]
-        if not available:
+        cheapest = self.cheapest
+        if cheapest is None:
             return []
-        dated = [o for o in available if o.delivery_time]
-        fastest = min(dated, key=lambda o: (*delivery_sort(o), o.price)) if dated else None
-        cheapest = min(available, key=lambda o: (o.price, *delivery_sort(o)))
+        fastest = min(
+            (o for o in self.offers if o.delivery_time and o.can_order),
+            key=lambda o: (*delivery_sort(o), o.price),
+            default=None,
+        )
         result = []
         if fastest:
             result.append(FeaturedOffer(fastest, ["Самая быстрая доставка"]))
@@ -56,11 +67,13 @@ class OfferGroup:
 
     @property
     def min_price(self) -> float | None:
-        return min((o.price for o in self.offers if o.currency == "RUB"), default=None)
+        offer = self.cheapest
+        return offer.price if offer else None
 
     @property
     def in_stock(self) -> bool:
-        return any(o.is_stock for o in self.offers)
+        offer = self.cheapest
+        return offer.is_stock if offer else False
 
     @property
     def total_amount(self) -> int:
@@ -68,8 +81,15 @@ class OfferGroup:
 
     @property
     def best_delivery(self) -> datetime | None:
-        dates = [o.delivery_time for o in self.offers if o.delivery_time]
-        return min(dates) if dates else None
+        offer = self.cheapest
+        return offer.delivery_time if offer else None
+
+
+def _analog_sort(group: OfferGroup) -> tuple[bool, float]:
+    offer = group.cheapest
+    if offer is None:
+        return True, float("inf")
+    return not offer.is_stock, offer.price
 
 
 @dataclass
@@ -114,5 +134,5 @@ def group_offers(offers: list[Offer]) -> SearchResult:
         group.offers.append(o)
     for g in groups.values():
         g.offers = sort_offers(g.offers)
-    analog_groups = sorted(groups.values(), key=lambda g: (not g.in_stock, g.min_price if g.min_price is not None else float("inf")))
+    analog_groups = sorted(groups.values(), key=_analog_sort)
     return SearchResult(originals=originals, analog_groups=analog_groups)

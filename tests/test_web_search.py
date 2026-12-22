@@ -109,6 +109,41 @@ def test_search_page_renders_originals_and_analogs_with_markup(client):
     assert "источник: демо-данные" in html  # провайдер в тесте не autoeuro
 
 
+def test_analog_row_matches_orderable_price_and_its_delivery_range(monkeypatch):
+    offers = [
+        make_offer(cross_type=0, offer_key="pack", price=500, amount=1, packing=2,
+                   is_stock=True, delivery_time=dt(25)),
+        make_offer(cross_type=0, offer_key="cheap", price=650,
+                   delivery_time=dt(28), delivery_time_max=dt(31)),
+        make_offer(cross_type=0, offer_key="fast", price=700, is_stock=True, delivery_time=dt(26)),
+    ]
+    client = make_client(monkeypatch, {"TOYOTA": offers, "DAIHATSU": []})
+    try:
+        html = client.get("/search?q=0446533471").text
+        row, details = html.split('class="analog-row"', 1)[1].split('</tr>', 1)
+        assert "780.00 ₽" in row and "Под заказ" in row and "29.10 – 01.11" in row
+        assert 'data-label="Срок поставки"' in row and "Ближайший срок" not in html
+        assert "600.00 ₽" in details and "Недоступно" in details
+        assert 'data-offer-key="cheap"' in details and 'data-offer-key="fast"' in details
+        assert 'data-offer-key="pack"' not in details
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_unavailable_analog_row_keeps_details_without_promising_price_or_delivery(monkeypatch):
+    offer = make_offer(cross_type=0, offer_key="empty", amount=0, price=500, delivery_time=dt(25))
+    client = make_client(monkeypatch, {"TOYOTA": [offer], "DAIHATSU": []})
+    try:
+        html = client.get("/search?q=0446533471").text
+        row, details = html.split('class="analog-row"', 1)[1].split('</tr>', 1)
+        assert "Недоступно" in row and "Под заказ" not in row and "В наличии" not in row
+        assert "₽" not in row and "26.10" not in row
+        assert "600.00 ₽" in details and "26.10" in details and "Недоступно" in details
+        assert 'data-offer-key="empty"' not in details
+    finally:
+        app.dependency_overrides.clear()
+
+
 def test_search_page_shows_provider_error(failing_client):
     response = failing_client.get("/search", params={"q": "0446533471"})
     assert response.status_code == 200

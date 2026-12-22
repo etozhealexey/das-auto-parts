@@ -62,12 +62,13 @@
             <th>Наименование</th>
             <th class="num">Предложений</th>
             <th class="num">Наличие</th>
-            <th class="num">Ближайший срок</th>
+            <th class="num">Срок поставки</th>
             <th class="num">Цена от</th>
           </tr>
         </thead>
         <tbody>
         {% for g in result.analog_groups %}
+          {% set offer = g.cheapest %}
           <tr class="analog-row" data-group="{{ loop.index }}" tabindex="0" role="button" aria-expanded="false" aria-controls="analog-{{ loop.index }}">
             <td>
               <div class="offer-brand">{{ g.brand }}</div>
@@ -75,9 +76,19 @@
             </td>
             <td class="analog-name">{{ g.name or '—' }}</td>
             <td class="num" data-label="Предложений">{{ g.count }} <span class="chevron">▸</span></td>
-            <td class="num" data-label="Наличие">{% if g.in_stock %}<span class="tag-pill green">В наличии</span>{% else %}<span class="tag-pill orange">Под заказ</span>{% endif %}</td>
-            <td class="num" data-label="Ближайший срок">{{ g.best_delivery|date('%d.%m') if g.best_delivery else '—' }}</td>
-            <td class="price" data-label="Цена от">{{ g.min_price|money }}</td>
+            <td class="num" data-label="Наличие">
+              {% if not offer %}<span class="muted">Недоступно</span>
+              {% elif offer.is_stock %}<span class="tag-pill green">В наличии</span>
+              {% else %}<span class="tag-pill orange">Под заказ</span>{% endif %}
+            </td>
+            <td class="num" data-label="Срок поставки">
+              {% if offer and offer.delivery_time %}
+                {% set start = offer.delivery_time|date %}
+                {% set end = offer.delivery_time_max|date %}
+                {{ start }}{% if end and end != start %} – {{ end }}{% endif %}
+              {% else %}—{% endif %}
+            </td>
+            <td class="price" data-label="Цена от">{{ offer.price|money if offer else '—' }}</td>
           </tr>
           <tr id="analog-{{ loop.index }}" class="analog-detail" data-group="{{ loop.index }}" hidden>
             <td colspan="6" class="analog-detail-cell">

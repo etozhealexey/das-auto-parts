@@ -62,43 +62,74 @@ def test_group_name_taken_from_first_nonempty():
     assert group.name == "Колодки TOYOTA CAMRY 06=>"
 
 
-def test_group_aggregates():
+def test_analog_summary_uses_one_orderable_offer_and_keeps_all_details():
     offers = [
-        make_offer(brand="SANGSIN", code="SP2080", cross_type=3, price=1500.0, is_stock=False, amount=3,
-                   delivery_time=dt(5, month=11)),
-        make_offer(brand="SANGSIN", code="SP2080", cross_type=3, price=1395.47, is_stock=True, amount=1,
-                   delivery_time=None),
-        make_offer(brand="SANGSIN", code="SP2080", cross_type=3, price=1600.0, is_stock=False, amount=10,
-                   delivery_time=dt(31)),
+        make_offer(cross_type=3, offer_key="pack", price=500, is_stock=True, amount=1,
+                   packing=2, delivery_time=dt(25)),
+        make_offer(cross_type=3, offer_key="cheapest", price=650, amount=3, delivery_time=dt(31)),
+        make_offer(cross_type=3, offer_key="fast", price=700, is_stock=True, amount=10,
+                   delivery_time=dt(27)),
     ]
     (group,) = group_offers(offers).analog_groups
-    assert group.count == 3
-    assert group.min_price == 1395.47
-    assert group.in_stock is True
-    assert group.total_amount == 14
+    assert group.min_price == 650
+    assert group.in_stock is False
     assert group.best_delivery == dt(31)
-    assert [o.price for o in group.offers] == [1395.47, 1500.0, 1600.0]
+    assert group.count == 3
+    assert group.total_amount == 14
+    assert [o.price for o in group.offers] == [500, 700, 650]
 
 
-def test_group_without_dates_has_no_best_delivery_and_not_in_stock():
-    offers = [make_offer(brand="A", code="1", cross_type=0, price=5.0, is_stock=False, delivery_time=None)]
+def test_analog_with_no_delivery_date_does_not_borrow_one_from_another_offer():
+    offers = [
+        make_offer(cross_type=0, offer_key="cheap", price=5, delivery_time=None),
+        make_offer(cross_type=0, offer_key="dated", price=6, delivery_time=dt(29)),
+    ]
     (group,) = group_offers(offers).analog_groups
     assert group.best_delivery is None
     assert group.in_stock is False
-    assert group.min_price == 5.0
+    assert group.min_price == 5
 
 
-def test_groups_ordered_in_stock_first_then_by_min_price():
+def test_analog_price_tie_uses_end_of_delivery_range_then_start():
     offers = [
-        make_offer(brand="EXPENSIVE-STOCK", code="1", cross_type=0, price=5000.0, is_stock=True),
-        make_offer(brand="CHEAP-ORDER", code="2", cross_type=0, price=100.0, is_stock=False),
-        make_offer(brand="CHEAP-STOCK", code="3", cross_type=3, price=900.0, is_stock=False),
-        make_offer(brand="CHEAP-STOCK", code="3", cross_type=3, price=1000.0, is_stock=True),
-        make_offer(brand="MID-ORDER", code="4", cross_type=0, price=500.0, is_stock=False),
+        make_offer(cross_type=0, offer_key="wide", is_stock=True,
+                   delivery_time=dt(25), delivery_time_max=dt(31)),
+        make_offer(cross_type=0, offer_key="firm", is_stock=True, delivery_time=dt(30)),
+        make_offer(cross_type=0, offer_key="narrow", delivery_time=dt(28), delivery_time_max=dt(30)),
+    ]
+    (group,) = group_offers(offers).analog_groups
+    assert group.best_delivery == dt(28)
+    assert not group.in_stock
+
+
+def test_unavailable_analogs_have_no_summary_and_sort_last():
+    offers = [
+        make_offer(cross_type=0, offer_key=None, price=1, is_stock=True, delivery_time=dt(24)),
+        make_offer(cross_type=0, offer_key="empty", amount=0, price=2, is_stock=True),
+        make_offer(cross_type=0, offer_key="eur", currency="EUR", price=3),
+        make_offer(cross_type=0, offer_key="free", price=0),
+        make_offer(cross_type=0, offer_key="pack", amount=2000, packing=1000),
+        make_offer(cross_type=0, offer_key="valid", brand="AVAILABLE", price=100),
+    ]
+    available, unavailable = group_offers(offers).analog_groups
+    assert available.brand == "AVAILABLE"
+    assert unavailable.count == 5
+    assert unavailable.min_price is None
+    assert unavailable.in_stock is False
+    assert unavailable.best_delivery is None
+
+
+def test_groups_ordered_by_displayed_stock_then_price():
+    offers = [
+        make_offer(brand="STOCK", offer_key="stock", cross_type=0, price=5000, is_stock=True),
+        make_offer(brand="CHEAP", offer_key="cheap", cross_type=0, price=100),
+        make_offer(brand="MIXED", offer_key="order", cross_type=3, price=900),
+        make_offer(brand="MIXED", offer_key="fast", cross_type=3, price=1000, is_stock=True),
+        make_offer(brand="MID", offer_key="mid", cross_type=0, price=500),
     ]
     result = group_offers(offers)
-    assert [g.brand for g in result.analog_groups] == ["CHEAP-STOCK", "EXPENSIVE-STOCK", "CHEAP-ORDER", "MID-ORDER"]
-    assert result.analog_groups[0].min_price == 900.0
+    assert [g.brand for g in result.analog_groups] == ["STOCK", "CHEAP", "MID", "MIXED"]
+    assert result.analog_groups[-1].min_price == 900
 
 
 def test_same_brand_different_codes_are_different_groups():
@@ -119,7 +150,7 @@ def test_original_with_same_brand_code_as_analog_stays_in_originals():
 
 
 def test_offer_group_count_property():
-    g = OfferGroup(brand="A", code="1", name=None, offers=[make_offer(price=1.0), make_offer(price=2.0)])
+    g = OfferGroup(brand="A", code="1", name=None, offers=[make_offer(price=1.0, offer_key="one"), make_offer(price=2.0)])
     assert g.count == 2 and g.min_price == 1.0
 
 
