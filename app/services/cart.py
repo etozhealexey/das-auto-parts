@@ -134,13 +134,23 @@ async def _cart_offer(session, provider, offer_key):
         PriceOffer.provider == provider, PriceOffer.offer_key == offer_key,
         PriceOffer.fetched_at == latest_generation(),
     )
+    lookup = lookup.order_by(PriceOffer.fetched_at.desc(), PriceOffer.id.desc()).limit(1)
     if session.get_bind().dialect.name == "postgresql":
-        # Компактный индекс вместо сканирования всего кэша. Полный ключ выше
-        # обязательно проверяется: совпадение хэша не означает совпадение предложения.
+        # Индекс по хэшу ускоряет поиск, полный ключ проверяется выше.
         lookup = lookup.where(func.md5(PriceOffer.offer_key) == func.md5(offer_key))
-    row = await session.scalar(
-        lookup.order_by(PriceOffer.fetched_at.desc(), PriceOffer.id.desc()).limit(1)
-    )
+        # Блокируем именно выбранный id, чтобы при замене поколения не взять
+        # более старую копию из другого запроса. Очистка пропускает занятые строки.
+        chosen = lookup.with_only_columns(PriceOffer.id).correlate(None).scalar_subquery()
+        locked = select(PriceOffer).where(PriceOffer.id == chosen).with_for_update(
+            read=True, key_share=True, of=PriceOffer
+        )
+        row = await session.scalar(locked)
+        if row is None:
+            # Пока ждали блокировку, поиск мог заменить строку через DELETE + INSERT.
+            # В READ COMMITTED повтор увидит новое поколение с тем же ключом.
+            row = await session.scalar(locked)
+    else:
+        row = await session.scalar(lookup)
     if row is None:
         raise CartQuantityError("Предложение устарело. Повторите поиск и добавьте товар заново")
     return PricingService._row_to_offer(row), utc_timestamp(row.fetched_at)

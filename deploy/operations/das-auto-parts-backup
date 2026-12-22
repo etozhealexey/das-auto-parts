@@ -1,13 +1,151 @@
-#!/bin/bash
-set -euo pipefail
-umask 077
-backup_dir=/var/backups/das-auto-parts
-stamp=$(date -u +%Y%m%dT%H%M%SZ)
-file="$backup_dir/dasauto-$stamp.dump"
-partial=$(mktemp "$backup_dir/dasauto-$stamp.XXXXXXXX.partial")
-trap 'rm -f -- "$partial"' EXIT
-trap 'exit 1' HUP INT TERM
-runuser -u postgres -- pg_dump -Fc dasauto > "$partial"
-mv -- "$partial" "$file"
-find "$backup_dir" -maxdepth 1 -type f -name 'dasauto-*.dump' -mtime +7 -delete
-printf 'Das-Auto-Parts backup completed: %s\n' "$stamp"
+#!/usr/bin/python3 -I
+"""Create and rotate full PostgreSQL backups for Das-Auto-Parts."""
+
+import argparse
+import fcntl
+import os
+import re
+import signal
+import stat
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path("/var/backups/das-auto-parts")
+RELEASES = ROOT / "releases"
+FULL_NAMES = ("database.dump", "dasauto-before.dump")
+DAILY = re.compile(r"dasauto-[0-9]{8}T[0-9]{6}Z\.dump")
+KEEP_DAILY = 1
+KEEP_RELEASE = 2
+
+
+def verify(path):
+    toc = subprocess.check_output(["pg_restore", "--list", path])
+    for table in (
+        "alembic_version",
+        "orders",
+        "payments",
+        "crm_stock_movements",
+        "price_list_items",
+        "price_offers",
+    ):
+        if f" TABLE DATA public {table} ".encode() not in toc:
+            raise RuntimeError(f"Incomplete backup: missing {table} in {path}")
+    subprocess.run(["pg_restore", "--exit-on-error", "--file=/dev/null", path], check=True)
+    print(f"Verified {path.relative_to(ROOT)}", flush=True)
+
+
+def destination(release):
+    if release is None:
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        return ROOT / f"dasauto-{stamp}.dump"
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", release):
+        raise ValueError("Expected a release directory name")
+    folder = RELEASES / release
+    if not stat.S_ISDIR(folder.lstat().st_mode):
+        raise ValueError("Not a release directory")
+    if any(os.path.lexists(folder / name) for name in FULL_NAMES):
+        raise FileExistsError("Release already has a backup")
+    return folder / FULL_NAMES[0]
+
+
+def create(path):
+    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".partial") as file:
+        partial = Path(file.name)
+        subprocess.run(
+            ["runuser", "-u", "postgres", "--", "pg_dump", "-Fc", "dasauto"],
+            stdout=file,
+            check=True,
+        )
+        os.fsync(file.fileno())
+        verify(partial)
+        os.link(partial, path)  # Atomic publication without replacing an existing backup.
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    print(f"Published {path.relative_to(ROOT)}", flush=True)
+
+
+def snapshot():
+    daily = [p for p in ROOT.iterdir() if DAILY.fullmatch(p.name)]
+    releases = []
+    if RELEASES.exists():
+        for folder in RELEASES.iterdir():
+            if stat.S_ISDIR(folder.lstat().st_mode):
+                releases.extend(
+                    folder / name for name in FULL_NAMES if os.path.lexists(folder / name)
+                )
+    files = {}
+    for path in daily + releases:
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            # Reading a dump can change its atime. Only compare identity and content metadata.
+            files[path] = (
+                info.st_mtime_ns,
+                info.st_ctime_ns,
+                info.st_dev,
+                info.st_ino,
+                info.st_size,
+            )
+    return files
+
+
+def rotate(created=None, preview=False):
+    files = snapshot()
+    keep, remove = [], []
+    for daily, limit in ((True, KEEP_DAILY), (False, KEEP_RELEASE)):
+        group = [p for p in files if (p.parent == ROOT) == daily]
+        group.sort(key=lambda p: (files[p][0], p), reverse=True)
+        if len(group) > limit:
+            keep.extend(group[:limit])
+            remove.extend(group[limit:])
+    if created is not None and (created in remove or created not in files):
+        raise RuntimeError("New backup would be discarded, check system time")
+    for path in remove:
+        print(f"Candidate {path.relative_to(ROOT)} ({files[path][-1]} bytes)", flush=True)
+    if preview or not remove:
+        return
+    for path in keep:
+        if path != created:
+            verify(path)
+    if snapshot() != files:
+        raise RuntimeError("Backup set changed during verification, aborting rotation")
+    for path in remove:
+        path.unlink()
+    print(f"Removed {len(remove)} obsolete full backups", flush=True)
+
+
+def interrupted(signum, frame):
+    # Exit through the temporary file and lock cleanup on systemd stop or SSH hangup.
+    raise SystemExit(128 + signum)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--release", metavar="NAME", help="back up in an existing release directory")
+    mode.add_argument("--prune", action="store_true", help="rotate without creating a new backup")
+    mode.add_argument("--dry-run", action="store_true", help="only list obsolete full backups")
+    args = parser.parse_args()
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGHUP, interrupted)
+    os.umask(0o077)
+    lock = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if RELEASES.is_symlink():
+            raise ValueError("Refusing symlink to releases")
+        created = None
+        if not (args.prune or args.dry_run):
+            created = destination(args.release)
+            create(created)
+        rotate(created, args.dry_run)
+    finally:
+        os.close(lock)
+
+
+if __name__ == "__main__":
+    main()

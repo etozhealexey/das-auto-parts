@@ -1,0 +1,20 @@
+[Unit]
+Description=Das-Auto-Parts expired offer cache cleanup
+After=postgresql.service
+
+[Service]
+Type=oneshot
+User=dasauto
+Group=dasauto
+WorkingDirectory=/srv/das-auto-parts
+ExecStart=/srv/das-auto-parts/.venv/bin/python -B -m scripts.cleanup_price_offers
+TimeoutStartSec=20min
+Nice=15
+CPUWeight=20
+IOWeight=20
+MemoryMax=256M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+UMask=0077

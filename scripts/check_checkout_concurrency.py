@@ -3,7 +3,7 @@
 import asyncio
 import importlib.util
 import os
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
@@ -17,8 +17,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import get_settings
 from app.db import Base
-from app.models import CartItem, Customer, Order, PriceOffer
-from app.services import supplier_orders
+from app.models import CartItem, Customer, Order, OrderItem, PriceOffer
+from app.services import cart, supplier_orders
 from app.services.cart import (
     CartError,
     CheckoutForm,
@@ -26,10 +26,13 @@ from app.services.cart import (
     cart_version,
     checkout,
     get_cart_items,
+    remove_item,
+    set_qty,
 )
 from app.services.pricing.base import BrandMatch, Offer, SupplierOrderResult
 from app.services.pricing.policy import PricePolicy
-from app.services.pricing.service import PricingService
+from app.services.pricing.service import EMPTY_MARKER, PricingService
+from scripts.cleanup_price_offers import cleanup
 
 
 def check_legacy_cart_migration(connection):
@@ -193,6 +196,148 @@ async def check_search_pool(factory):
         assert await session.scalar(count) == len(codes)
 
 
+def cached_offer(code, key, *, days=45, provider="retention", amount=10):
+    return PriceOffer(
+        provider=provider,
+        query_code=code,
+        offer_key=key,
+        brand="" if key == EMPTY_MARKER else "TEST",
+        code=code,
+        price=0 if key == EMPTY_MARKER else 100,
+        amount=0 if key == EMPTY_MARKER else amount,
+        fetched_at=datetime.now(UTC) - timedelta(days=days),
+    )
+
+
+async def check_offer_cleanup(engine, factory, form):
+    class Provider:
+        name = "retention"
+
+        async def search_items(self, brand, code, with_crosses=False):
+            return [Offer(brand=brand, code=code, price=100, amount=10, offer_key="owner")]
+
+    pricing = PricingService(Provider(), timedelta(minutes=30), PricePolicy())
+    customer = Customer(id=100, name="Retention", initials="ТТ")
+    active = [
+        cached_offer("OWNER", "owner"),
+        cached_offer("GUEST", "guest"),
+        cached_offer("ADDING", "adding"),
+    ]
+    # Более поздняя копия гостевого ключа скрыта пустым ответом на другой запрос.
+    # Если удалить только этот маркер, корзина ошибочно увидит остаток в 1 шт.
+    hidden = [
+        cached_offer("CROSS", "guest", days=43, amount=1),
+        cached_offer("CROSS", EMPTY_MARKER, days=42),
+    ]
+    expired = [
+        cached_offer("OWNER", "owner", provider="other-retention"),
+        cached_offer("REMOVED", "unused"),
+        cached_offer("EMPTY", EMPTY_MARKER),
+    ]
+    fresh = [
+        cached_offer("FRESH", "new", days=6),
+        cached_offer("NEWEMPTY", EMPTY_MARKER, days=0),
+    ]
+    rows = active + hidden + expired + fresh
+    async with factory() as session:
+        session.add_all([customer, *rows])
+        await session.commit()
+
+    async def remaining():
+        async with factory() as session:
+            query = select(PriceOffer.id).where(PriceOffer.id.in_([r.id for r in rows]))
+            return set(await session.scalars(query))
+
+    async def add(key, owner=None, token=None):
+        async with factory() as session:
+            return await add_to_cart(
+                session,
+                customer=owner,
+                cart_token=token,
+                provider=Provider.name,
+                offer_key=key,
+                qty=1,
+                policy=pricing.policy,
+            )
+
+    owner_item = await add("owner", owner=customer)
+    guest_item = await add("guest", token="retention-guest")
+    read_offer = cart._cart_offer
+
+    async def clean_before_insert(session, provider, offer_key):
+        offer = await read_offer(session, provider, offer_key)
+        # Второе соединение чистит кэш, пока транзакция добавления ещё не вставила строку.
+        async with asyncio.timeout(10):
+            deleted = await cleanup(engine, batch_size=2, pause=0)
+        left = await remaining()
+        assert deleted == len(rows) - len(left)
+        assert not left.intersection(r.id for r in expired)
+        assert {r.id for r in active + fresh} <= left
+        return offer
+
+    with patch.object(cart, "_cart_offer", clean_before_insert):
+        adding = await add("adding", token="retention-adding")
+
+    async with factory() as session:
+        await set_qty(session, customer, None, owner_item.id, 3)
+        await set_qty(session, None, "retention-guest", guest_item.id, 2)
+        await set_qty(session, None, "retention-adding", adding.id, 4)
+    async with factory() as session:
+        assert [i.qty for i in await get_cart_items(session, None, "retention-guest")] == [2]
+        assert [i.qty for i in await get_cart_items(session, None, "retention-adding")] == [4]
+        snapshot = cart_version(await get_cart_items(session, customer, None))
+        order = await checkout(session, customer, form, pricing, confirmed_version=snapshot)
+        assert order.total == Decimal("360.00")
+        await remove_item(session, None, "retention-guest", guest_item.id)
+        await remove_item(session, None, "retention-adding", adding.id)
+
+    before = await remaining()
+    assert await cleanup(engine, batch_size=2, pause=0) == len(before) - len(fresh)
+    assert await remaining() == {r.id for r in fresh}
+    assert await cleanup(engine, batch_size=2, pause=0) == 0
+    async with factory() as session:
+        item = await session.scalar(select(OrderItem).where(OrderItem.order_id == order.id))
+        assert (item.offer_key, item.qty, item.price) == ("owner", 3, Decimal("120.00"))
+
+
+async def check_cart_during_refresh(factory):
+    class Provider:
+        name = "refresh"
+
+    pricing = PricingService(Provider(), timedelta(minutes=30), PricePolicy())
+    old = Offer(brand="TEST", code="REFRESH", price=100, amount=1, offer_key="same-key")
+    token = "refresh-guest"
+    async with factory() as session:
+        await pricing._store(session, old.code, [old])
+        await session.commit()
+        item = await add_to_cart(
+            session,
+            customer=None,
+            cart_token=token,
+            provider=Provider.name,
+            offer_key=old.offer_key,
+            qty=1,
+            policy=pricing.policy,
+        )
+
+    async with factory() as writer, factory() as buyer:
+        # Только в новом поколении хватает товара на две штуки.
+        await pricing._store(writer, old.code, [old.model_copy(update={"amount": 2})])
+        await writer.flush()
+        pid = await buyer.scalar(select(func.pg_backend_pid()))
+        blocked = text("SELECT pg_backend_pid() = ANY(pg_blocking_pids(:pid))")
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            change = tasks.create_task(set_qty(buyer, None, token, item.id, 2))
+            # Фиксируем замену только после того, как запрос корзины ждёт наш DELETE.
+            while not await writer.scalar(blocked, {"pid": pid}):
+                assert not change.done(), "Cart update did not wait for cache replacement"
+                await asyncio.sleep(0.01)
+            await writer.commit()
+
+    async with factory() as session:
+        assert [i.qty for i in await get_cart_items(session, None, token)] == [2]
+
+
 async def concurrent_dispatch(factory, order_id):
     class Provider:
         name = "demo"
@@ -309,8 +454,10 @@ async def main():
         await concurrent_add_and_search(factory)
         await check_search_pool(factory)
         await concurrent_dispatch(factory, orders[0].id)
+        await check_offer_cleanup(test_engine, factory, form)
+        await check_cart_during_refresh(factory)
         print(
-            "PostgreSQL: owner/guest atomic add, cache publication, supplier dispatch verified; duplicate checkout serialized; concurrent customers have unique order numbers; prices verified."
+            "PostgreSQL: owner/guest atomic add, cache publication and cleanup, supplier dispatch verified; duplicate checkout serialized; concurrent customers have unique order numbers; prices verified."
         )
     finally:
         if test_engine is not None:
