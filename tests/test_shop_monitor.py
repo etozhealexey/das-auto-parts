@@ -377,3 +377,21 @@ async def test_first_error_is_not_lost_on_telegram_outage(tmp_path):
     await monitor.Alerts(path).observe({"import": True, "failed_id": 12}, send)
     await monitor.Alerts(path).observe({"import": True, "failed_id": 12}, send)
     assert len(messages) == 1
+
+
+def test_disabled_report_is_not_an_incident_even_after_restart(tmp_path):
+    from scripts.monitor_services import parse_units
+
+    units = []
+    for job in ("backup", "offer-cleanup", "tbank-reconcile"):
+        units.extend(
+            (
+                f"Id=das-auto-parts-{job}.timer\nActiveState=active",
+                f"Id=das-auto-parts-{job}.service\nResult=success\nExecMainExitTimestamp=@900",
+            )
+        )
+    checks = parse_units("\n\n".join(units), now=1000, watch_price=False)
+    assert checks == {"backup": True, "offer-cleanup": True, "tbank-reconcile": True}
+    state = tmp_path / "alerts.json"
+    state.write_text(json.dumps({"open": ["daily-report", "import"], "failed_id": 7}))
+    assert monitor.Alerts(state).open == {"import"}

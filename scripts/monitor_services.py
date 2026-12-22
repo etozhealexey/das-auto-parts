@@ -10,7 +10,6 @@ PERIODS = {
     "backup": 26 * 3600,
     "offer-cleanup": 5 * 3600,
     "tbank-reconcile": 20 * 60,
-    "daily-report": 26 * 3600,
 }
 HEARTBEAT = Path("/var/lib/das-auto-parts-pricelist/heartbeat")
 
