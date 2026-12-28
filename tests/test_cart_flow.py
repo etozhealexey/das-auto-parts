@@ -492,7 +492,7 @@ def test_checkout_persists_and_shows_both_delivery_dates(client, checkout_provid
     checkout_provider.offers[0].delivery_time_max = datetime(2026, 11, 3, 19, 0, tzinfo=UTC)
     changed = shop_post(client, "/checkout", data=CHECKOUT_FORM)
     assert changed.status_code == 409
-    dates = "01.11.2026 – 04.11.2026"
+    dates = "31.10.2026 – 03.11.2026"
     assert dates in changed.text
     assert dates in client.get("/cart").text
     detail = shop_post(client, "/checkout", data=CHECKOUT_FORM)

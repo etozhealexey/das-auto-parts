@@ -86,7 +86,7 @@ def test_replacement_shows_new_terms_and_requires_separate_confirmation(
     page = review(client, checkout_provider)
     assert 'formaction="/checkout/replace"' in page.text
     assert page.text.index("Подтвердить заказ") < page.text.index('formaction="/checkout/replace"')
-    assert "2205.02 ₽" in page.text and "05.11.2026 – 07.11.2026" in page.text
+    assert "2205.02 ₽" in page.text and "04.11.2026 – 06.11.2026" in page.text
     assert "4889.72 ₽" in page.text
     check_fields(page)
     assert client.get("/api/v1/cart").json()["items"][0]["offer_key"] == flow.OFFER_KEY
@@ -94,7 +94,7 @@ def test_replacement_shows_new_terms_and_requires_separate_confirmation(
     result = shop_post(client, REPLACE, data=fields, follow_redirects=False)
     assert result.status_code == 200 and "Заказ пока не оформлен" in result.text
     assert version(result) != version(page)
-    assert "4410.04 ₽" in result.text and "05.11.2026 – 07.11.2026" in result.text
+    assert "4410.04 ₽" in result.text and "04.11.2026 – 06.11.2026" in result.text
     assert "4889.72 ₽" not in result.text and not choices(result)
     check_fields(result)
     assert len(checkout_provider.calls) == 2 and all(

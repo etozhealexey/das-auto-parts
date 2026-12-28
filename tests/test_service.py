@@ -212,7 +212,7 @@ async def test_search_by_code_applies_markup_but_caches_supplier_prices(session)
     assert len(offers) == 1
     assert offers[0].price == 2444.86
     assert offers[0].supplier_price == 2037.38
-    assert offers[0].delivery_time == dt(1, month=11)
+    assert offers[0].delivery_time == dt(31)
 
     assert session.commits == 1
     assert len(session.executed) == 1  # удаление старого кэша
@@ -317,15 +317,21 @@ def test_row_to_offer_round_trip():
 async def test_multiple_sources_same_key_and_cached_prices():
     from tests.pricelist_samples import sqlite_sessionmaker
 
-    primary = FakeProvider(BRANDS[:1], {"TOYOTA": [make_offer(offer_key="same", price=100)]})
-    second = FakeProvider(BRANDS[:1], {"TOYOTA": [make_offer(offer_key="same", price=80)]})
+    first = make_offer(offer_key="same", price=100, delivery_time=dt(28), delivery_time_max=dt(29))
+    other = make_offer(offer_key="same", price=80, delivery_time=dt(30), delivery_time_max=dt(31))
+    primary = FakeProvider(BRANDS[:1], {"TOYOTA": [first]})
+    primary.name = "autoeuro"
+    second = FakeProvider(BRANDS[:1], {"TOYOTA": [other]})
     second.name = "v01"
     service = PricingService(primary, timedelta(minutes=10), PricePolicy(), additional_providers=(second,))
     async with sqlite_sessionmaker() as factory:
         for _ in range(2):
             async with factory() as db:
                 offers = await service.search_by_code(db, "ABC")
-                assert {o.provider: o.price for o in offers} == {"fake": 120, "v01": 96}
+                assert {o.provider: (o.price, o.delivery_time, o.delivery_time_max) for o in offers} == {
+                    "autoeuro": (120, dt(28), dt(29)),
+                    "v01": (96, dt(30), dt(31)),
+                }
         assert primary.brand_queries == second.brand_queries == ["ABC"]
     assert service.for_provider("v01").provider is second
     assert service.for_provider("other") is None

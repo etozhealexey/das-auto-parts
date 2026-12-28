@@ -63,14 +63,16 @@ def test_from_values_converts_settings_types():
 
 def test_default_markup_for_storefront_and_standalone_policy(monkeypatch):
     monkeypatch.delenv("PRICE_MARKUP_PERCENT")
+    monkeypatch.delenv("DELIVERY_EXTRA_DAYS")
     policy = build_policy(Settings(_env_file=None))
     assert policy.client_price(100) == Decimal("120.00")
+    assert policy.extra_days == 0
     assert PricePolicy() == policy
 
 
 def test_client_date_shifts_by_extra_days_and_keeps_timezone():
     policy = PricePolicy()
-    assert policy.client_date(dt(31)) == dt(1, month=11)
+    assert policy.client_date(dt(31)) == dt(31)
     assert policy.client_date(dt(31)).tzinfo == MSK
     assert policy.client_date(None) is None
 
@@ -87,8 +89,8 @@ def test_apply_sets_client_price_and_keeps_supplier_price():
     assert client.price == 2444.86
     assert isinstance(client.price, float)
     assert client.supplier_price == 2037.38
-    assert client.delivery_time == dt(1, month=11)
-    assert client.delivery_time_max == dt(1, month=11)
+    assert client.delivery_time == dt(31)
+    assert client.delivery_time_max == dt(31)
     assert client.order_before == dt(27, 15)  # срок приёма заказа не сдвигается
     # остальные поля не тронуты
     assert (client.brand, client.code, client.amount, client.currency) == ("TOYOTA", "0446533471", 1, "RUB")
@@ -110,7 +112,7 @@ def test_apply_is_idempotent():
     assert twice is once
     assert twice.price == 2444.86
     assert twice.supplier_price == 2037.38
-    assert twice.delivery_time == dt(1, month=11)
+    assert twice.delivery_time == dt(31)
 
 
 def test_apply_keeps_none_dates():
@@ -129,6 +131,6 @@ def test_apply_with_zero_markup_keeps_price_but_marks_offer_as_applied():
     assert policy.apply(client) is client
 
 
-def test_apply_utc_dates_shift_in_utc():
+def test_apply_utc_dates_stay_in_utc():
     client = PricePolicy().apply(make_offer(price=1, delivery_time=datetime(2026, 12, 31, 23, 30, tzinfo=UTC)))
-    assert client.delivery_time == datetime(2027, 1, 1, 23, 30, tzinfo=UTC)
+    assert client.delivery_time == datetime(2026, 12, 31, 23, 30, tzinfo=UTC)

@@ -10,6 +10,7 @@ from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_PRICE_MARKUP_PERCENT = 20
+DEFAULT_DELIVERY_EXTRA_DAYS = 0
 
 
 def _integration_url(value: str, *, origin: bool, allow_loopback: bool = False) -> bool:
@@ -94,7 +95,7 @@ class Settings(BaseSettings):
     supplier_orders_retry_minutes: int = 5
     supplier_orders_max_attempts: int = 12
     price_markup_percent: float = DEFAULT_PRICE_MARKUP_PERCENT  # наценка к цене поставщика, %
-    delivery_extra_days: int = 1  # сдвиг сроков поставки относительно поставщика, дней
+    delivery_extra_days: int = DEFAULT_DELIVERY_EXTRA_DAYS  # сдвиг сроков поставки относительно поставщика, дней
 
     password_reset_enabled: bool = False
     password_reset_public_origin: str = ""

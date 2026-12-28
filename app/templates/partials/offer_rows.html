@@ -17,7 +17,9 @@
     </td>
     <td class="num offer-delivery" data-label="Срок поставки">
       {% if o.delivery_time %}
-        {{ o.delivery_time|date('%d.%m') }}{% if o.delivery_time_max and o.delivery_time_max.date() != o.delivery_time.date() %} – {{ o.delivery_time_max|date('%d.%m') }}{% endif %}
+        {% set start = o.delivery_time|date %}
+        {% set end = o.delivery_time_max|date %}
+        {{ start }}{% if end and end != start %} – {{ end }}{% endif %}
         {% if o.order_before %}<div class="offer-name">заказ до {{ o.order_before|date('%d.%m %H:%M') }}</div>{% endif %}
       {% else %}—{% endif %}
     </td>

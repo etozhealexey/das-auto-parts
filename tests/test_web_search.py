@@ -1,6 +1,6 @@
 """HTTP-слой поиска без базы: /api/v1/search и страница /search с поддельным сервисом цен."""
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -63,7 +63,7 @@ def test_api_search_returns_client_prices_without_supplier_fields(client):
     assert original["price"] == 2444.86
     assert "supplier_price" not in original
     assert "raw" not in original
-    assert original["delivery_time"] == "2026-11-01T09:00:00+03:00"  # +1 день
+    assert original["delivery_time"] == "2026-10-31T09:00:00+03:00"
     assert original["order_before"] == "2026-10-27T15:00:00+03:00"  # не сдвигается
     assert original["supplier"] == "Партнёр Авто-Евро"
     assert original["cross_type"] is None
@@ -96,7 +96,7 @@ def test_search_page_renders_originals_and_analogs_with_markup(client):
     assert "2\u202f444.86 ₽" in html  # 2037.38 + 20 %
     assert "1\u202f674.56 ₽" in html  # 1395.47 + 20 %
     assert "2\u202f037" not in html  # цена поставщика не показывается
-    assert "01.11" in html  # срок +1 день
+    assert "31.10" in html
     assert "заказ до 27.10 15:00" in html
     assert "Партнёр Авто-Евро" not in html
     assert "Официальный дилер через Авто-Евро" not in html
@@ -121,7 +121,7 @@ def test_analog_row_matches_orderable_price_and_its_delivery_range(monkeypatch):
     try:
         html = client.get("/search?q=0446533471").text
         row, details = html.split('class="analog-row"', 1)[1].split('</tr>', 1)
-        assert "780.00 ₽" in row and "Под заказ" in row and "29.10 – 01.11" in row
+        assert "780.00 ₽" in row and "Под заказ" in row and "28.10 – 31.10" in row
         assert 'data-label="Срок поставки"' in row and "Ближайший срок" not in html
         assert "600.00 ₽" in details and "Недоступно" in details
         assert 'data-offer-key="cheap"' in details and 'data-offer-key="fast"' in details
@@ -137,8 +137,8 @@ def test_unavailable_analog_row_keeps_details_without_promising_price_or_deliver
         html = client.get("/search?q=0446533471").text
         row, details = html.split('class="analog-row"', 1)[1].split('</tr>', 1)
         assert "Недоступно" in row and "Под заказ" not in row and "В наличии" not in row
-        assert "₽" not in row and "26.10" not in row
-        assert "600.00 ₽" in details and "26.10" in details and "Недоступно" in details
+        assert "₽" not in row and "25.10" not in row
+        assert "600.00 ₽" in details and "25.10" in details and "Недоступно" in details
         assert 'data-offer-key="empty"' not in details
     finally:
         app.dependency_overrides.clear()
@@ -222,3 +222,16 @@ def test_v01_source_in_cart_button_and_api(client, monkeypatch):
     assert "М-Партс" not in html
     rows = client.get("/api/v1/search?code=0446533471").json()
     assert {row["provider"] for row in rows if row["offer_key"] == "T1"} == {"fake", "v01"}
+
+
+@pytest.mark.parametrize(("hour", "expected"), [(20, "30.12 – 31.12"), (22, "31.12")])
+def test_delivery_range_uses_store_timezone_before_comparing_dates(monkeypatch, hour, expected):
+    start = datetime(2026, 12, 30, hour, tzinfo=UTC)
+    offer = make_offer(offer_key="T", delivery_time=start, delivery_time_max=start + timedelta(hours=2))
+    client = make_client(monkeypatch, {"TOYOTA": [offer], "DAIHATSU": []})
+    try:
+        html = client.get("/search?q=0446533471").text
+        cell = html.split('class="num offer-delivery"', 1)[1].split(">", 1)[1].split("<", 1)[0]
+        assert cell.strip() == expected
+    finally:
+        app.dependency_overrides.clear()

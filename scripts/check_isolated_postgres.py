@@ -48,7 +48,7 @@ async def main(url: URL):
                 AUTOEURO_API_KEY="",
                 AUTOEURO_DELIVERY_KEY="",
                 PRICE_MARKUP_PERCENT="20",
-                DELIVERY_EXTRA_DAYS="1",
+                DELIVERY_EXTRA_DAYS="0",
             )
             env.pop("CHECKS_ADMIN_DATABASE_URL", None)
             for module in ("scripts.check_checkout_concurrency", "scripts.check_crm_postgres"):

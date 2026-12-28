@@ -35,7 +35,7 @@ os.environ["AUTOEURO_API_KEY"] = ""
 os.environ["AUTOEURO_DELIVERY_KEY"] = ""
 os.environ["AUTOEURO_BASE_URL"] = "https://api.autoeuro.test/api/v2/json"
 os.environ["PRICE_MARKUP_PERCENT"] = "20"
-os.environ["DELIVERY_EXTRA_DAYS"] = "1"
+os.environ["DELIVERY_EXTRA_DAYS"] = "0"
 os.environ["PRICE_CACHE_TTL_MINUTES"] = "30"
 
 import pytest

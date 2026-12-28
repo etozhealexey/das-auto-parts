@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
-from app.config import DEFAULT_PRICE_MARKUP_PERCENT
+from app.config import DEFAULT_DELIVERY_EXTRA_DAYS, DEFAULT_PRICE_MARKUP_PERCENT
 from app.services.pricing.base import Offer
 
 _CENT = Decimal("0.01")
@@ -13,7 +13,7 @@ _CENT = Decimal("0.01")
 @dataclass(frozen=True)
 class PricePolicy:
     markup_percent: Decimal = Decimal(DEFAULT_PRICE_MARKUP_PERCENT)
-    extra_days: int = 1
+    extra_days: int = DEFAULT_DELIVERY_EXTRA_DAYS
 
     @classmethod
     def from_values(cls, markup_percent: float | str, extra_days: int) -> "PricePolicy":
