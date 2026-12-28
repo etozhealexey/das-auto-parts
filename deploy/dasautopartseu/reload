@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+if [ "$RENEWED_LINEAGE" = /etc/letsencrypt/live/dasautopartseu.ru ]; then
+    nginx -t
+    systemctl reload nginx
+fi
