@@ -12,11 +12,10 @@ from zoneinfo import ZoneInfo
 
 from app.config import get_settings
 from app.models import CartItem
-from app.services.pricing.base import Offer, PriceProviderError, normalize_code
+from app.services.pricing.base import MAX_MONEY, Offer, PriceProviderError, normalize_code
 from app.services.pricing.service import PricingService, utc_timestamp
 
 MAX_QTY = 999
-MAX_MONEY = Decimal("9999999999.99")  # Numeric(12, 2) для цен и суммы заказа.
 
 
 class CartError(Exception):
@@ -74,10 +73,17 @@ class Replacement:
     delivery: str
 
 
+def pricing_for_provider(pricing: PricingService, name: str) -> PricingService | None:
+    lookup = getattr(pricing, "for_provider", None)
+    service = lookup(name) if lookup else pricing
+    return service if service is not None and service.provider.name == name else None
+
+
 async def fresh_offers(item: CartItem, pricing: PricingService) -> list[Offer]:
     try:
         async with asyncio.timeout(30):
-            return await pricing.provider.search_items(item.brand, item.code, with_crosses=False)
+            offers = await pricing.provider.search_items(item.brand, item.code, with_crosses=False)
+            return [o for o in offers if o.provider in (None, item.provider)]
     except (PriceProviderError, TimeoutError) as exc:
         raise CheckoutReview(
             [
@@ -208,22 +214,23 @@ async def recheck_items(items: list[CartItem], pricing: PricingService) -> list[
     version = cart_version(items)
     for item in items:
         label = f"{item.brand} {item.code}"
-        if item.provider != pricing.provider.name:
+        service = pricing_for_provider(pricing, item.provider)
+        if service is None:
             messages.append(f"{label}: источник предложения изменился. Выберите товар заново.")
             alternatives[item.id] = []
             continue
-        key = (item.brand.upper(), normalize_code(item.code))
+        key = (item.provider, item.brand.upper(), normalize_code(item.code))
         if key not in found:
-            found[key] = await fresh_offers(item, pricing)
+            found[key] = await fresh_offers(item, service)
         offers = found[key]
         offer, problem = check_original(
-            item, offers, totals[item.provider, item.offer_key], pricing
+            item, offers, totals[item.provider, item.offer_key], service
         )
         record_limits(item, offer, datetime.now(UTC))
         if problem:
             messages.append(problem)
             alternatives[item.id] = [
-                choice for choice, raw in replacements(item, items, offers, pricing, version)
+                choice for choice, raw in replacements(item, items, offers, service, version)
             ]
             continue
         price = Decimal(str(offer.price))

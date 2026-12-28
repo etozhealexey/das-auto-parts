@@ -32,6 +32,7 @@ from app.services.checkout_review import (
     CheckoutReview,
     cart_version,
     fresh_offers,
+    pricing_for_provider,
     recheck_items,
     record_limits,
     same_part,
@@ -41,7 +42,7 @@ from app.services.checkout_review import (
 from app.services.pricing.base import normalize_code
 from app.services.pricing.policy import PricePolicy
 from app.services.pricing.service import PricingService, latest_generation, utc_timestamp
-from app.services.supplier_orders import DISABLED_MESSAGE
+from app.services.supplier_orders import DISABLED_MESSAGE, MANUAL_MESSAGE
 from app.services.tbank import MAX_RECEIPT_LINES
 
 
@@ -217,6 +218,8 @@ async def add_to_cart(
     await _lock_cart(session, customer, None if customer else cart_token)
     raw, fetched_at = await _cart_offer(session, provider, offer_key)
     offer = policy.apply(raw)
+    if Decimal(str(offer.price)) > MAX_MONEY:
+        raise CartQuantityError("Цена предложения превышает допустимую сумму заказа")
 
     existing = await session.scalar(
         select(CartItem).where(
@@ -334,18 +337,21 @@ async def replace_checkout_offer(
     source = next((i for i in items if str(i.id) == source_id), None)
     if (
         source is None
-        or source.provider != pricing.provider.name
         or len(digest) != 64
         or cart_version(items) != confirmed_version
     ):
         raise CheckoutReview(["Корзина изменилась. Проверьте актуальные предложения."])
 
+    service = pricing_for_provider(pricing, source.provider)
+    if service is None:
+        raise CheckoutReview(["Источник предложения изменился. Выберите товар заново."])
+
     # Пока ждём сеть, покупатель может менять корзину в другой вкладке.
-    offers = await fresh_offers(source, pricing)
+    offers = await fresh_offers(source, service)
     checked_at = datetime.now(UTC)
     items = await _locked_checkout_items(session, customer, confirmed_version)
     source = next(i for i in items if str(i.id) == source_id)
-    raw = selected_replacement(source, items, offers, pricing, confirmed_version, replacement)
+    raw = selected_replacement(source, items, offers, service, confirmed_version, replacement)
     target = next(
         (i for i in items if i.provider == source.provider and i.offer_key == raw.offer_key),
         source,
@@ -354,7 +360,7 @@ async def replace_checkout_offer(
     _check_quantity(raw, qty)
     # Не подменяем кэш всех марок ответом по одной. Время снимка — время
     # проверки, чтобы более новый поиск (включая пустой) мог отменить замену.
-    await pricing._store(session, _checkout_query(target.id), [raw], fetched_at=checked_at)
+    await service._store(session, _checkout_query(target.id), [raw], fetched_at=checked_at)
     await session.flush()
     changed = "Предложение обновилось. Повторите проверку заказа."
     try:
@@ -375,7 +381,7 @@ async def replace_checkout_offer(
     target.is_stock = raw.is_stock
     target.qty = qty
     record_limits(target, raw, checked_at)
-    set_checkout_terms(target, pricing.policy.apply(raw))
+    set_checkout_terms(target, service.policy.apply(raw))
     await session.commit()
 
 
@@ -411,8 +417,12 @@ async def checkout(
         await session.commit()
         raise CheckoutReview(messages)
     tbank_demo = form.payment_method == "tbank_demo"
-    send_to_supplier = get_settings().supplier_orders_enabled and not tbank_demo
-    disabled_message = "Тестовый заказ Т-Банка" if tbank_demo else DISABLED_MESSAGE
+    manual = any(item.provider == "v01" for item in items)
+    send_to_supplier = settings.supplier_orders_enabled and not (manual or tbank_demo)
+    if manual:
+        disabled_message = MANUAL_MESSAGE
+    else:
+        disabled_message = "Тестовый заказ Т-Банка" if tbank_demo else DISABLED_MESSAGE
     order = Order(
         customer_id=customer.id,
         number=f"TMP-{uuid4().hex[:24]}",

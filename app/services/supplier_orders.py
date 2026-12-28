@@ -30,6 +30,7 @@ from app.services.pricing.base import (
 
 log = logging.getLogger(__name__)
 DISABLED_MESSAGE = 'Отправка поставщику выключена (SUPPLIER_ORDERS_ENABLED=false)'
+MANUAL_MESSAGE = "Закупка вручную: заказ содержит позиции М-Партс"
 
 
 def awaiting_dispatch():
@@ -83,6 +84,13 @@ async def send_order(
         await session.refresh(order)
         return order
     order = await load_order(session, claimed)
+    if any(item.provider == "v01" for item in order.items):
+        order.supplier_status = "disabled"
+        order.supplier_message = MANUAL_MESSAGE
+        order.supplier = None
+        order.supplier_attempts -= 1
+        await session.commit()
+        return order
     items = [
         SupplierOrderItem(offer_key=i.offer_key, quantity=i.qty)
         for i in order.items

@@ -207,3 +207,18 @@ def test_foreign_currency_is_displayed_and_cannot_be_added(monkeypatch):
         assert 'data-offer-key="EUR-key"' not in html
     finally:
         app.dependency_overrides.clear()
+
+
+def test_v01_source_in_cart_button_and_api(client, monkeypatch):
+    secondary = FakeProvider([], {"TOYOTA": [make_offer(offer_key="T1", supplier="М-Партс")], "DAIHATSU": []})
+    secondary.name = "v01"
+    primary = FakeProvider(BRANDS, {"TOYOTA": TOYOTA_OFFERS, "DAIHATSU": []})
+    service = PricingService(primary, timedelta(minutes=30), PricePolicy(), additional_providers=(secondary,))
+    monkeypatch.setattr(api_module, "get_pricing_service", lambda: service)
+    monkeypatch.setattr(pages_module, "get_pricing_service", lambda: service)
+    html = client.get("/search?q=0446533471").text
+    assert 'data-provider="v01" data-offer-key="T1"' in html
+    assert 'data-provider="fake" data-offer-key="T1"' in html
+    assert "М-Партс" not in html
+    rows = client.get("/api/v1/search?code=0446533471").json()
+    assert {row["provider"] for row in rows if row["offer_key"] == "T1"} == {"fake", "v01"}

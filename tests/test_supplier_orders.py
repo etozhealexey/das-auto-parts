@@ -312,3 +312,21 @@ async def test_demo_analog_is_confirmed_by_exact_article():
     direct = await provider.search_items(analog.brand, analog.code, with_crosses=False)
     match = next(o for o in direct if o.offer_key == analog.offer_key)
     assert (match.brand, match.code, match.price, match.amount) == (analog.brand, analog.code, analog.price, analog.amount)
+
+
+def test_mixed_order_never_partially_dispatched(db, monkeypatch):
+    factory, order_id = db
+    monkeypatch.setattr(get_settings(), "supplier_orders_enabled", True)
+    provider = StubProvider(result=SupplierOrderResult(accepted=True, order_id="555"))
+
+    async def go():
+        async with factory() as session:
+            order = await supplier_orders.load_order(session, order_id)
+            order.items[-1].provider = "v01"
+            await session.commit()
+            return await supplier_orders.send_order(session, order, provider)
+
+    order = run(go())
+    assert provider.calls == []
+    assert order.supplier_status == "disabled"
+    assert order.supplier_message == supplier_orders.MANUAL_MESSAGE

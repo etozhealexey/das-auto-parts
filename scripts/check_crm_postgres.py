@@ -9,6 +9,7 @@ import uuid
 
 os.environ["SUPPLIER_ORDERS_ENABLED"] = "false"
 os.environ["PRICE_PROVIDER"] = "demo"
+os.environ["V01_ENABLED"] = "false"
 os.environ["PRICE_LIST_URL"] = ""
 os.environ["APP_ENV"] = "local"
 os.environ["ALLOWED_HOSTS"] = '["*"]'

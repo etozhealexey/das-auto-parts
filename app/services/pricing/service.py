@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import logging
 from contextlib import asynccontextmanager, nullcontext
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from weakref import WeakValueDictionary
@@ -17,6 +18,7 @@ from app.config import Settings, get_settings
 from app.models import PriceOffer
 from app.services.pricing.autoeuro import AutoEuroProvider
 from app.services.pricing.base import (
+    MAX_MONEY,
     BrandMatch,
     Offer,
     PriceProvider,
@@ -25,6 +27,7 @@ from app.services.pricing.base import (
 )
 from app.services.pricing.demo import DemoProvider
 from app.services.pricing.policy import PricePolicy
+from app.services.pricing.v01 import V01Provider
 
 log = logging.getLogger(__name__)
 
@@ -99,6 +102,17 @@ async def _publication_lock(session: AsyncSession, key: int):
         delay = min(delay * 2, 1.0)
 
 
+@dataclass
+class _BrandHints:
+    """Известные марки исходного артикула в пределах одного поиска."""
+
+    names: dict[str, str] = field(default_factory=dict)
+    incomplete: bool = False
+
+    def add(self, name: str) -> None:
+        self.names.setdefault(name.strip().upper(), name)
+
+
 class PricingService:
     def __init__(
         self,
@@ -107,6 +121,7 @@ class PricingService:
         policy: PricePolicy,
         *,
         refresh_slots: int = 1,
+        additional_providers: tuple[PriceProvider, ...] = (),
     ):
         self.provider = provider
         self.cache_ttl = cache_ttl
@@ -114,15 +129,56 @@ class PricingService:
         self._refresh_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         self._pg_slots = asyncio.Semaphore(refresh_slots) if refresh_slots else None
 
+        self._additional = tuple(
+            PricingService(other, cache_ttl, policy, refresh_slots=refresh_slots)
+            for other in additional_providers
+        )
+        for service in self._additional:
+            service._pg_slots = self._pg_slots
+
+    def for_provider(self, name: str) -> "PricingService | None":
+        return next((s for s in (self, *self._additional) if s.provider.name == name), None)
+
+    async def aclose(self) -> None:
+        for service in (self, *self._additional):
+            if hasattr(service.provider, "aclose"):
+                await service.provider.aclose()
+
     async def search_by_code(
         self, session: AsyncSession, code: str, *, force_refresh: bool = False
     ) -> list[Offer]:
         """Все предложения по артикулу у всех брендов, которые его выпускают (с наценкой)."""
-        raw_offers = await self.search_supplier_offers(session, code, force_refresh=force_refresh)
-        return [self.policy.apply(o) for o in raw_offers]
+        offers = []
+        failure = None
+        # Один AsyncSession нельзя использовать конкурентно. М-Партс может
+        # вернуть пустой список брендов даже при наличии цен по паре бренд + номер.
+        hints = _BrandHints() if self._additional else None
+        query_code = normalize_code(code)
+        for service in (self, *self._additional):
+            try:
+                raw = await service.search_supplier_offers(
+                    session, code, force_refresh=force_refresh, brand_hints=hints
+                )
+            except PriceProviderError as exc:
+                failure = exc
+                if hints is not None:
+                    hints.incomplete = True
+                log.warning("Источник цен %s недоступен", service.provider.name)
+                continue
+            for offer in raw:
+                if hints is not None and offer.is_original_request and normalize_code(offer.code) == query_code:
+                    hints.add(offer.brand)
+                priced = self.policy.apply(offer)
+                if Decimal(str(priced.price)) > MAX_MONEY:
+                    continue
+                offers.append(priced.model_copy(update={"provider": service.provider.name}))
+        if failure and not offers:
+            raise failure
+        return offers
 
     async def search_supplier_offers(
-        self, session: AsyncSession, code: str, *, force_refresh: bool = False
+        self, session: AsyncSession, code: str, *, force_refresh: bool = False,
+        brand_hints: _BrandHints | None = None,
     ) -> list[Offer]:
         """Исходные предложения поставщика без наценки (из кэша или от провайдера)."""
         query_code = normalize_code(code)
@@ -137,34 +193,42 @@ class PricingService:
         # Ожидание того же артикула начинается до первого SQL-запроса.
         async with self._refresh_locks.setdefault(key, asyncio.Lock()):
             async with _cache_transaction(session):
-                cached = await self._load_cached(session, query_code, ttl)
+                cached = await self._load_cached(session, query_code, ttl, brand_hints)
             if cached is not None:
                 return cached
             if session.get_bind().dialect.name == "postgresql":
-                return await self._refresh_postgres(session, key, query_code, ttl)
-            offers = await self._fetch(query_code)
+                return await self._refresh_postgres(session, key, query_code, ttl, brand_hints)
+            offers = await self._fetch(query_code, brand_hints)
             async with _cache_transaction(session):
-                await self._store(session, query_code, offers)
+                await self._store(session, query_code, offers, brand_hints=brand_hints)
             return offers
 
     async def _refresh_postgres(
-        self, session: AsyncSession, key: int, query_code: str, ttl: timedelta
+        self, session: AsyncSession, key: int, query_code: str, ttl: timedelta, brand_hints: _BrandHints | None
     ) -> list[Offer]:
         # Оставляем соединение для других запросов. При пуле 1+0 берём блокировку
         # только на публикацию: другой процесс мог успеть первым за время HTTP.
         async with self._pg_slots or nullcontext():
-            offers = await self._fetch(query_code) if self._pg_slots is None else None
+            offers = await self._fetch(query_code, brand_hints) if self._pg_slots is None else None
             async with _publication_lock(session, key):
-                cached = await self._load_cached(session, query_code, ttl)
+                cached = await self._load_cached(session, query_code, ttl, brand_hints)
                 if cached is not None:
                     return cached
                 if offers is None:
-                    offers = await self._fetch(query_code)
-                await self._store(session, query_code, offers)
+                    offers = await self._fetch(query_code, brand_hints)
+                await self._store(session, query_code, offers, brand_hints=brand_hints)
                 return offers
 
-    async def _fetch(self, query_code: str) -> list[Offer]:
+    async def _fetch(self, query_code: str, brand_hints: _BrandHints | None = None) -> list[Offer]:
         brands: list[BrandMatch] = await self.provider.search_brands(query_code)
+        if brand_hints is not None:
+            for match in brands:
+                if normalize_code(match.code) == query_code:
+                    brand_hints.add(match.brand)
+            if not brands:
+                if brand_hints.incomplete and not brand_hints.names:
+                    raise PriceProviderError("Не удалось определить марки для поиска")
+                brands = [BrandMatch(brand=name, code=query_code) for name in brand_hints.names.values()]
         if not brands:
             return []
 
@@ -192,7 +256,9 @@ class PricingService:
         offers.sort(key=lambda o: (o.cross_type is not None, not o.is_stock, o.price))
         return offers
 
-    async def _load_cached(self, session: AsyncSession, query_code: str, ttl: timedelta) -> list[Offer] | None:
+    async def _load_cached(
+        self, session: AsyncSession, query_code: str, ttl: timedelta, brand_hints: _BrandHints | None = None
+    ) -> list[Offer] | None:
         fresh_after = datetime.now(UTC) - ttl
         rows = (await session.scalars(
             select(PriceOffer)
@@ -202,6 +268,9 @@ class PricingService:
         )).all()
         if not rows:
             return None
+        if brand_hints is not None and self._additional:
+            for name in (rows[0].raw or {}).get("_dap_brands", []):
+                brand_hints.add(name)
         return dedupe_offers([self._row_to_offer(r) for r in rows if r.offer_key != EMPTY_MARKER])
 
     async def _store(
@@ -211,6 +280,7 @@ class PricingService:
         offers: list[Offer],
         *,
         fetched_at: datetime | None = None,
+        brand_hints: _BrandHints | None = None,
     ) -> None:
         await session.execute(
             delete(PriceOffer).where(
@@ -218,15 +288,20 @@ class PricingService:
             )
         )
         now = fetched_at or datetime.now(UTC)
+        # Даже если у основного поставщика закончился товар, его марка
+        # нужна для повторного запроса после сбоя другого поставщика.
+        metadata = {}
+        if self._additional and brand_hints and brand_hints.names:
+            metadata["_dap_brands"] = list(brand_hints.names.values())
         if not offers:
             # Запоминаем и пустой результат, чтобы не дёргать API повторно в пределах TTL
             session.add(
                 PriceOffer(
                     provider=self.provider.name, query_code=query_code, brand="", code=query_code,
-                    price=Decimal(0), amount=0, offer_key=EMPTY_MARKER, fetched_at=now,
+                    price=Decimal(0), amount=0, offer_key=EMPTY_MARKER, fetched_at=now, raw=metadata or None,
                 )
             )
-        for o in offers:
+        for index, o in enumerate(offers):
             session.add(
                 PriceOffer(
                     provider=self.provider.name,
@@ -249,7 +324,7 @@ class PricingService:
                     packing=o.packing,
                     unit=o.unit,
                     offer_key=o.offer_key,
-                    raw=o.raw,
+                    raw={**(o.raw or {}), **metadata} if not index and metadata else o.raw,
                     fetched_at=now,
                 )
             )
@@ -286,7 +361,13 @@ def get_pricing_service() -> PricingService:
     global _service
     if _service is None:
         settings = get_settings()
+        additional = ()
+        if settings.v01_enabled:
+            additional = (V01Provider(
+                settings.v01_login.strip(), settings.v01_password_md5.get_secret_value().lower()
+            ),)
         _service = PricingService(
+            additional_providers=additional,
             provider=build_provider(settings),
             cache_ttl=timedelta(minutes=settings.price_cache_ttl_minutes),
             policy=build_policy(settings),

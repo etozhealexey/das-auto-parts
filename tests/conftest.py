@@ -8,6 +8,9 @@ import os
 
 os.environ["DATABASE_URL"] = "postgresql+asyncpg://test:test@localhost:5432/test"
 os.environ["PRICE_PROVIDER"] = "demo"
+os.environ["V01_ENABLED"] = "false"
+os.environ["V01_PASSWORD_MD5"] = ""
+os.environ["V01_LOGIN"] = ""
 os.environ["PASSWORD_RESET_ENABLED"] = "false"
 os.environ["TELEGRAM_ORDER_NOTIFICATIONS_ENABLED"] = "false"
 os.environ["TELEGRAM_BOT_TOKEN"] = ""

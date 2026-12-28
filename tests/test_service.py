@@ -312,3 +312,80 @@ def test_row_to_offer_round_trip():
     restored = PricingService._row_to_offer(row)
     assert restored == offer
     assert isinstance(restored.price, float) and isinstance(restored.rejects, float)
+
+
+async def test_multiple_sources_same_key_and_cached_prices():
+    from tests.pricelist_samples import sqlite_sessionmaker
+
+    primary = FakeProvider(BRANDS[:1], {"TOYOTA": [make_offer(offer_key="same", price=100)]})
+    second = FakeProvider(BRANDS[:1], {"TOYOTA": [make_offer(offer_key="same", price=80)]})
+    second.name = "v01"
+    service = PricingService(primary, timedelta(minutes=10), PricePolicy(), additional_providers=(second,))
+    async with sqlite_sessionmaker() as factory:
+        for _ in range(2):
+            async with factory() as db:
+                offers = await service.search_by_code(db, "ABC")
+                assert {o.provider: o.price for o in offers} == {"fake": 120, "v01": 96}
+        assert primary.brand_queries == second.brand_queries == ["ABC"]
+    assert service.for_provider("v01").provider is second
+    assert service.for_provider("other") is None
+
+
+async def test_partial_source_failure(session):
+    primary = FakeProvider(BRANDS[:1], {"TOYOTA": PriceProviderError("offline")})
+    second = FakeProvider(BRANDS[:1], {"TOYOTA": [make_offer(offer_key="ok")]})
+    second.name = "v01"
+    service = PricingService(primary, timedelta(minutes=10), PricePolicy(), additional_providers=(second,))
+    assert [o.provider for o in await service.search_by_code(session, "ABC")] == ["v01"]
+    second.items["TOYOTA"] = []
+    with pytest.raises(PriceProviderError):
+        await service.search_by_code(session, "ABC")
+
+
+async def test_v01_can_price_a_known_brand_even_if_primary_has_no_stock(session):
+    primary = FakeProvider(BRANDS[:1], {"TOYOTA": []})
+    second = FakeProvider([], {"TOYOTA": [make_offer(offer_key="alternate")]})
+    second.name = "v01"
+    service = PricingService(primary, timedelta(minutes=10), PricePolicy(), additional_providers=(second,))
+    results = await service.search_by_code(session, "04465-33471")
+    assert [o.provider for o in results] == ["v01"]
+    assert second.item_queries == [("TOYOTA", "0446533471")]
+
+
+async def test_failure_does_not_cache_empty_v01_when_brand_is_unknown():
+    from tests.pricelist_samples import sqlite_sessionmaker
+
+    primary = FakeProvider(BRANDS[:1], {"TOYOTA": [make_offer(offer_key="first")]})
+    second = FakeProvider([], {"TOYOTA": [make_offer(offer_key="second")]})
+    second.name = "v01"
+    service = PricingService(primary, timedelta(minutes=10), PricePolicy(), additional_providers=(second,))
+    from unittest.mock import AsyncMock
+
+    async with sqlite_sessionmaker() as factory, factory() as db:
+        search = primary.search_brands
+        primary.search_brands = AsyncMock(side_effect=PriceProviderError("offline"))
+        with pytest.raises(PriceProviderError):
+            await service.search_by_code(db, "0446533471")
+        primary.search_brands = search
+        offers = await service.search_by_code(db, "0446533471")
+        assert {o.provider for o in offers} == {"fake", "v01"}
+
+
+async def test_cached_brand_survives_empty_stock_and_v01_retry():
+    from tests.pricelist_samples import sqlite_sessionmaker
+
+    primary = FakeProvider(BRANDS[:1], {"TOYOTA": []})
+    second = FakeProvider([], {"TOYOTA": PriceProviderError("offline")})
+    second.name = "v01"
+    service = PricingService(primary, timedelta(minutes=10), PricePolicy(), additional_providers=(second,))
+    async with sqlite_sessionmaker() as factory, factory() as db:
+        with pytest.raises(PriceProviderError):
+            await service.search_by_code(db, "0446533471")
+        second.items["TOYOTA"] = [make_offer(offer_key="back")]
+        assert [o.provider for o in await service.search_by_code(db, "0446533471")] == ["v01"]
+        assert primary.brand_queries == ["0446533471"]
+
+
+async def test_offer_exceeding_storage_limit_after_markup_is_excluded(session):
+    service, _ = make_service({"TOYOTA": [make_offer(price=9_000_000_000)], "DAIHATSU": []})
+    assert await service.search_by_code(session, "0446533471") == []

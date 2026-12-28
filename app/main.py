@@ -43,8 +43,8 @@ async def lifespan(app: FastAPI):
         await asyncio.gather(*tasks, return_exceptions=True)
         from app.services.pricing.service import _service
 
-        if _service is not None and hasattr(_service.provider, "aclose"):
-            await _service.provider.aclose()
+        if _service is not None:
+            await _service.aclose()
 
 
 def create_app() -> FastAPI:

@@ -13,7 +13,7 @@ from app.receipt_consent import CHECKOUT_RECEIPT_VERSION, RECEIPT_CONSENT_TEXT
 from app.routers.acquiring import start_order_payment
 from app.services import cart as cart_service
 from app.services.cart import CartError, CheckoutForm, CheckoutReview
-from app.services.checkout_review import delivery_range
+from app.services.checkout_review import delivery_range, pricing_for_provider
 from app.services.pricing import get_pricing_service
 from app.services.supplier_orders import send_order_by_id
 from app.templating import templates
@@ -104,9 +104,12 @@ async def cart_add(
         raise HTTPException(status_code=422, detail="Некорректные данные товара") from exc
     token = None if customer else get_cart_token(request)
     try:
+        pricing = pricing_for_provider(get_pricing_service(), payload.provider)
+        if pricing is None:
+            raise CartError("Источник предложения изменился. Выберите товар заново.")
         await cart_service.add_to_cart(
             session, customer=customer, cart_token=token, provider=payload.provider,
-            offer_key=payload.offer_key, qty=payload.qty, policy=get_pricing_service().policy,
+            offer_key=payload.offer_key, qty=payload.qty, policy=pricing.policy,
         )
     except CartError as exc:
         if _wants_json(request):

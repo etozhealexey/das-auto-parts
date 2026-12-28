@@ -80,6 +80,9 @@ class Settings(BaseSettings):
     session_max_age_days: int = 30
 
     price_provider: Literal["demo", "autoeuro"] = "demo"
+    v01_enabled: bool = False
+    v01_login: str = Field(default="", repr=False)
+    v01_password_md5: SecretStr = SecretStr("")
     autoeuro_api_key: str = ""
     autoeuro_delivery_key: str = ""
     autoeuro_base_url: str = "https://api.autoeuro.ru/api/v2/json"
@@ -142,6 +145,17 @@ class Settings(BaseSettings):
     site_city: str = "Санкт-Петербург, склад Шушары"
     site_phone: str = "+7 (993) 961-25-08"
     timezone: str = "Europe/Moscow"  # в каком поясе показывать даты и сроки
+
+    @model_validator(mode="after")
+    def validate_v01(self):
+        if self.v01_enabled:
+            if self.price_provider != "autoeuro":
+                raise ValueError("V01 подключается только вместе с Автоевро")
+            if not self.v01_login.strip() or not re.fullmatch(
+                r"[0-9a-fA-F]{32}", self.v01_password_md5.get_secret_value()
+            ):
+                raise ValueError("Для М-Партс нужны V01_LOGIN и V01_PASSWORD_MD5")
+        return self
 
     @field_validator("db_pool_recycle_seconds")
     @classmethod

@@ -1,10 +1,13 @@
 """Общий контракт источника цен. Любой поставщик реализует PriceProvider."""
 
 from datetime import datetime
+from decimal import Decimal
 from math import isfinite
 from typing import Protocol
 
 from pydantic import BaseModel
+
+MAX_MONEY = Decimal("9999999999.99")  # Numeric(12, 2) для цен и суммы заказа.
 
 
 class BrandMatch(BaseModel):
@@ -25,6 +28,7 @@ class Offer(BaseModel):
     code: str
     name: str | None = None
     price: float
+    provider: str | None = None
     currency: str = "RUB"
     supplier_price: float | None = None  # цена поставщика до наценки; None — наценка ещё не применена
     amount: int = 0
@@ -60,6 +64,7 @@ class OfferOut(BaseModel):
     code: str
     name: str | None = None
     price: float
+    provider: str | None = None
     currency: str = "RUB"
     amount: int = 0
     is_stock: bool = False

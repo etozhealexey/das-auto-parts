@@ -37,6 +37,7 @@ async def main(url: URL):
                 CHECKOUT_TEST_DATABASE_URL=connection,
                 APP_ENV="local",
                 PRICE_PROVIDER="demo",
+                V01_ENABLED="false",
                 SUPPLIER_ORDERS_ENABLED="false",
                 TBANK_DEMO_ENABLED="false",
                 TBANK_LIVE_ENABLED="false",

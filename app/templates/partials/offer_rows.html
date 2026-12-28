@@ -25,7 +25,7 @@
     <td class="num offer-cart">
       {% if o.can_order %}
       <div class="cart-control" role="group" aria-label="Корзина: {{ o.brand }} {{ o.code }}"
-           data-provider="{{ provider }}" data-offer-key="{{ o.offer_key or '' }}"
+           data-provider="{{ o.provider or provider }}" data-offer-key="{{ o.offer_key or '' }}"
            data-step="{{ o.packing if o.packing and o.packing > 0 else 1 }}" data-max="{{ [o.amount, 999]|min }}">
         <button class="btn small add-to-cart" type="button"{% if not o.offer_key or o.amount < (o.packing or 1) %} disabled{% endif %}>В корзину</button>
         <div class="cart-quantity" hidden>
