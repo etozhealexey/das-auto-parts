@@ -1,0 +1,23 @@
+[Unit]
+Description=DasAutoPartsEU lead notifications
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=dasauto
+Group=dasauto
+SupplementaryGroups=daseu
+WorkingDirectory=/srv/das-auto-parts
+ExecStart=/srv/das-auto-parts/.venv/bin/python -B -m scripts.eu_leads
+Restart=on-failure
+RestartSec=30s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/spool/daseu
+MemoryMax=192M
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
