@@ -160,6 +160,16 @@ class V01Provider:
         finally:
             await response.aclose()
 
+        # search/brands также возвращает объект с записями брендов под составными ключами.
+        if (
+            action == "brands"
+            and isinstance(payload, dict)
+            and payload
+            and not any(key.lower().startswith("error") for key in payload)
+        ):
+            payload = list(payload.values())
+            if any(isinstance(row, dict) and row.get("errorMessage") for row in payload):
+                raise PriceProviderError("V01: ошибка поиска брендов")
         if not isinstance(payload, list):
             raise PriceProviderError(f"V01: некорректный ответ {action}")
         rows = [r for r in payload if isinstance(r, dict) and _text(r.get("brand"))]

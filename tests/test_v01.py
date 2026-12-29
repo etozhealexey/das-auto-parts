@@ -288,3 +288,33 @@ def test_v01_requires_live_provider_and_credentials():
         _env_file=None, price_provider="autoeuro", v01_enabled=True, v01_login=LOGIN, v01_password_md5=DIGEST
     )
     assert DIGEST not in repr(settings) and LOGIN not in repr(settings)
+
+
+async def test_brands_indexed_by_supplier_key(api):
+    provider, requests, replies = api
+    replies.append(httpx.Response(200, json={
+        "VAG_5q0505311j": {
+            "brand": "VAG", "number": "5q0505311j", "description": "Поперечный рычаг",
+            "availability": True,
+        }
+    }))
+    matches = await provider.search_brands("5Q0505311J")
+    assert [(b.brand, b.code) for b in matches] == [("VAG", "5q0505311j")]
+    replies.append(httpx.Response(200, json=[
+        dict(ARTICLE, brand="VAG", number="5q0505311j", price=16870.41),
+        dict(ARTICLE, brand="GSP", number="510346", price=1498.47),
+    ]))
+    items = await provider.search_items(matches[0].brand, matches[0].code)
+    assert [(o.brand, o.is_original_request) for o in items] == [("VAG", True), ("GSP", False)]
+    assert requests[1].url.params["withOutAnalogs"] == "0"
+
+
+@pytest.mark.parametrize("payload", [
+    {}, {"error": {"brand": "VAG"}}, {"data": {"number": "123"}},
+    {"VAG_123": {"brand": "VAG", "availability": False, "errorMessage": "invalid"}},
+])
+async def test_invalid_brands_mapping_is_not_a_negative_cache_entry(api, payload):
+    provider, _, replies = api
+    replies.append(httpx.Response(200, json=payload))
+    with pytest.raises(PriceProviderError):
+        await provider.search_brands("123")
